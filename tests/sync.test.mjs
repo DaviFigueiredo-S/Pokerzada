@@ -1,0 +1,199 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {Repository} from '../dist/js/repository.js';
+
+const storage=()=>{
+ const map=new Map();
+ return {getItem:k=>map.get(k)??null,setItem:(k,v)=>map.set(k,v),removeItem:k=>map.delete(k),
+  get length(){return map.size;},key:i=>[...map.keys()][i]};
+};
+function setup(){
+ globalThis.localStorage=storage();
+ globalThis.sessionStorage=storage();
+ globalThis.window=new EventTarget();
+ window.POKERZADA_CONFIG={supabaseUrl:'https://mock.supabase.co',publishableKey:'mock'};
+ const repo=new Repository();
+ repo.mode='cloud';repo.auth={user:{id:'user1'},access_token:'t1',refresh_token:'r1'};
+ return repo;
+}
+const turn=()=>new Promise(resolve=>setImmediate(resolve));
+const session={id:'s',revision:3,rounds:[{id:'existing',revision:7},{id:'legacy'}]};
+
+test('rodada nova, edição, legado e exclusão enviam a revisão correspondente',async()=>{
+ const repo=setup();
+ repo.execute=async cmd=>cmd.payload.expectedRoundRevision;
+ for(const [type,payload,expected] of [['round',{id:'new'},-1],['round',{id:'existing'},7],
+  ['round',{id:'legacy'},0],['deleteRound',{roundId:'existing'},7],['round',{id:'existing',expectedRoundRevision:4},4]]){
+  assert.equal(await repo.send(type,payload,session),expected);
+ }
+});
+test('a leitura leve usa fallback somente quando a RPC está ausente',async()=>{
+ const repo=setup(),paths=[];
+ repo.useLightSnapshot=true;
+ repo.request=async path=>{
+  paths.push(path.split('/').at(-1));
+  if(path.endsWith('_light'))throw Object.assign(Error('absent'),{code:'PGRST202'});
+  return {revision:1};
+ };
+ await repo.load();await repo.load();
+ assert.deepEqual(paths,['poker_snapshot_light','poker_snapshot','poker_snapshot']);
+ repo.disconnect();
+ repo.request=async path=>{assert.ok(path.endsWith('_light'));throw Object.assign(Error('denied'),{httpStatus:403});};
+ await assert.rejects(repo.load(),/denied/);
+});
+test('dez invalidações durante uma leitura geram uma única leitura posterior',async()=>{
+ const repo=setup(),base=Promise.withResolvers();
+ let calls=0;
+ repo.request=async()=>++calls===1?base.promise:{revision:12};
+ const old=repo.load(),updates=Array.from({length:10},()=>repo.load(true));
+ assert.equal(calls,1);base.resolve({revision:1});
+ await old;
+ for(const value of await Promise.all(updates))assert.equal(value.revision,12);
+ assert.equal(calls,2);
+});
+test('mudança de tela durante leitura leve não exibe snapshot parcial',async()=>{
+ const repo=setup(),base=Promise.withResolvers(),renders=[];
+ repo.useLightSnapshot=true;
+ repo.changed=()=>renders.push(repo.state.audit);
+ repo.request=async path=>path.endsWith('_light')?base.promise:{revision:2,audit:['audit']};
+ const old=repo.load();
+ repo.useLightSnapshot=false;
+ const full=repo.load();base.resolve({revision:2,audit:[]});
+ await Promise.all([old,full]);assert.deepEqual(renders,[['audit']]);
+});
+test('evento durante falha de leitura ainda agenda a recuperação',async()=>{
+ const repo=setup(),base=Promise.withResolvers();
+ let calls=0;repo.request=async()=>++calls===1?base.promise:{revision:4};
+ const failed=assert.rejects(repo.load(),/offline/),recovery=repo.load(true);
+ base.reject(Error('offline'));await failed;
+ assert.equal((await recovery).revision,4);
+});
+test('leitura antiga não apaga a leitura em andamento de outra sessão',async()=>{
+ const repo=setup(),old=Promise.withResolvers(),next=Promise.withResolvers();
+ let calls=0;repo.request=()=>++calls===1?old.promise:next.promise;
+ const first=repo.load();repo.disconnect();const current=repo.load();
+ old.resolve({revision:15});await first;
+ assert.equal(repo.loading,current);
+ next.resolve({revision:1});await current;
+ assert.equal(repo.state.revision,1);assert.equal(calls,2);
+});
+test('55P03 preserva a pendência e agrupa consultas simultâneas do mesmo recibo',async()=>{
+ const repo=setup();let writes=0,checks=0;
+ repo.request=async path=>{
+  if(path.endsWith('poker_command')){writes++;throw Object.assign(Error('busy'),{code:'55P03',httpStatus:400});}
+  if(path.endsWith('operation_status')){checks++;return {applied:true};}
+  return {revision:2};
+ };
+ await assert.rejects(repo.send('rebuy',{playerId:'p',amount:500},session),/busy/);
+ const key=repo.pendingKey;
+ assert.equal(JSON.parse(localStorage.getItem(key)).id,repo.pending.id);
+ await Promise.all([repo.retry(),repo.retry(),repo.reconcilePending()]);
+ assert.equal(checks,1);assert.equal(writes,1);
+ assert.equal(repo.pending,null);assert.equal(localStorage.getItem(key),null);
+});
+test('duas abas da mesma conta não apagam recibos uma da outra',async()=>{
+ const a=setup(),b=new Repository();
+ b.mode='cloud';b.auth=a.auth;
+ a.request=b.request=async()=>{throw Error('timeout');};
+ await Promise.all([a,b].map(repo=>assert.rejects(repo.send('rebuy',{playerId:'p',amount:500},session),/timeout/)));
+ assert.notEqual(a.pendingKey,b.pendingKey);
+ a.request=async path=>path.endsWith('operation_status')?{applied:true}:{revision:1};
+ await a.retry();
+ const reloaded=new Repository();reloaded.auth=b.auth;reloaded.restorePending();
+ assert.equal(reloaded.pending.id,b.pending.id);
+ assert.equal(localStorage.length,1);
+});
+test('pendência antiga persiste após atualização e envia novamente o mesmo ID',async()=>{
+ const repo=setup();
+ localStorage.setItem(repo.pendingKey,JSON.stringify({id:'operation',type:'rebuy',payload:{amount:400},sessionId:'s'}));
+ repo.restorePending();
+ const writes=[];
+ repo.request=async(path,body)=>{
+  if(path.endsWith('operation_status'))return {applied:false};
+  if(body.command){writes.push(body.command.id);return {ok:true};}
+  return {revision:3};
+ };
+ await repo.send('rebuy',{amount:400},session);
+ assert.deepEqual(writes,['operation']);assert.equal(localStorage.length,0);
+});
+test('uma resposta tardia de renovação não restaura credenciais após desconexão',async()=>{
+ const repo=setup(),auth=Promise.withResolvers();
+ repo.request=()=>auth.promise;
+ const refreshing=repo.refreshToken();repo.disconnect();repo.auth=null;
+ auth.resolve({access_token:'expired'});await refreshing;
+ assert.equal(repo.auth,null);assert.equal(sessionStorage.length,0);
+});
+test('socket rejeitado, reconexão, token, eventos em rajada e limpeza',async t=>{
+ const repo=setup(),sockets=[];
+ t.mock.timers.enable({apis:['setTimeout','setInterval']});
+ const previous=globalThis.WebSocket;
+ globalThis.WebSocket=class{
+  constructor(){this.readyState=0;this.sent=[];sockets.push(this);}
+  open(){this.readyState=1;this.onopen();}
+  send(data){this.sent.push(JSON.parse(data));}
+  receive(event,payload,ref){this.onmessage({data:JSON.stringify({event,payload,ref,topic:'realtime:pokerzada'})});}
+  close(){this.readyState=3;this.onclose();}
+ };
+ t.after(()=>{repo.disconnect();globalThis.WebSocket=previous;});
+ let reads=0,refreshes=0;
+ repo.request=async path=>{
+  if(path.includes('refresh_token')){refreshes++;return {access_token:'new',refresh_token:'r2',user:{id:'user1'}};}
+  return {revision:++reads};
+ };
+ await repo.activate();
+ const first=sockets[0];first.open();
+ assert.equal(first.sent[0].event,'phx_join');
+ first.receive('phx_reply',{status:'error'},'1');
+ t.mock.timers.tick(1000);assert.equal(sockets.length,2);
+ const current=sockets[1];current.open();current.receive('phx_reply',{status:'ok'},'1');
+ await turn();assert.equal(reads,2);
+ await Promise.all([repo.refreshToken(),repo.refreshToken()]);
+ assert.equal(refreshes,1);
+ assert.equal(current.sent.at(-1).payload.access_token,'new');
+ for(let i=0;i<10;i++)current.receive('postgres_changes',{});
+ t.mock.timers.tick(100);await turn();assert.equal(reads,3);
+ current.close();window.dispatchEvent(new Event('online'));
+ assert.equal(sockets.length,3);
+ repo.disconnect();
+ t.mock.timers.tick(60000);assert.equal(sockets.length,3);assert.equal(reads,3);
+});
+
+test('a intenção do formulário sobrevive à conciliação automática antes do clique seguinte',async()=>{
+ const repo=setup(),unique=new Set();
+ repo.request=async(path,body)=>{
+  if(body?.command){
+   unique.add(body.command.id);
+   if(!repo.state)throw Error('resposta perdida');
+   return {ok:true};
+  }
+  return path.endsWith('operation_status')?{applied:true}:{revision:4};
+ };
+ await assert.rejects(repo.send('rebuy',{amount:500},session,'id-one'),/perdida/);
+ await repo.reconcilePending();
+ repo.lastSend=0;
+ await repo.send('rebuy',{amount:500},session,'id-one');
+ assert.deepEqual([...unique],['id-one']);
+});
+test('outro formulário de Re-Buy ou valor modificado requer conferência explícita',async()=>{
+ for(const [id,amount] of [['new',500],['old',700]]){
+  const repo=setup();
+  repo.pending={id:'old',type:'rebuy',sessionId:'s',payload:{amount:500}};
+  repo.request=async path=>{
+   assert.ok(!path.endsWith('poker_command'));
+   return path.endsWith('operation_status')?{applied:true}:{revision:4};
+  };
+  await assert.rejects(repo.send('rebuy',{amount},session,id),/Confira os lançamentos/);
+ }
+});
+test('recarregar com dois recibos pendentes confere ambos sem reenviar o já aplicado',async()=>{
+ const repo=setup(),queries=[],writes=[];
+ for(const id of ['a','b'])localStorage.setItem(repo.pendingPrefix+':'+id,JSON.stringify({id,type:'rebuy',payload:{amount:300}}));
+ repo.restorePending();
+ repo.request=async(path,body)=>{
+  if(path.endsWith('operation_status')){queries.push(body.operation_id);return {applied:body.operation_id==='a'};}
+  if(body?.command){writes.push(body.command.id);return {ok:true};}
+  return {revision:7};
+ };
+ await repo.reconcilePending();
+ assert.deepEqual(queries,['a','b']);assert.deepEqual(writes,['b']);assert.equal(localStorage.length,0);
+});

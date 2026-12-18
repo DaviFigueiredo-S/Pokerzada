@@ -206,6 +206,38 @@ test('Estatísticas, navegação e Retrospectiva usam os mesmos critérios na te
  expect(await image.failure()).toBeNull();
 });
 
+test('Re-Buy confirmado sem resposta, reconexão e reenvio no mesmo formulário',async({page,request})=>{
+ const f=await fixture(request),api=fixtureApi(request,f.owner),sent=[];
+ await isolatedPage(page,f.owner,c=>{
+  if(c.type!=='rebuy')return;
+  sent.push(c.id);return sent.length===1?'lost':null;
+ });
+ await openPage(page,'mesa');
+ await page.locator('.arena [data-id="'+f.owner+'"]').click();
+ const button=page.locator('#rebuy-form button.primary');
+ await button.click();
+ await expect(page.locator('#rebuy-form .error')).toContainText('Não foi possível conectar');
+ const recovered=page.waitForResponse(r=>r.url().endsWith('/poker_operation_status'));
+ await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+ await recovered;
+ await expect(page.locator('[data-action=pending]')).toHaveCount(0);
+ await page.waitForTimeout(1000); // outside the double-click guard
+ await button.click();
+ await expect(page.locator('#dialog .info small').first()).toContainText('1 re-buys');
+ expect(sent).toEqual([sent[0],sent[0]]);
+ const s=await api.session(f.sid);
+ expect(s.entries.filter(e=>e.kind==='rebuy')).toHaveLength(1);
+ await page.keyboard.press('Escape');
+ await openPage(page,'config');
+ const download=page.waitForEvent('download');
+ await page.locator('[data-action=backup]').click();
+ const saved=JSON.parse(await (await import('node:fs/promises')).readFile(await (await download).path(),'utf8'));
+ expect(saved.audit).toEqual((await api.snapshot()).audit);
+ expect(saved.audit.some(a=>a.id===sent[0])).toBeTruthy();
+ await page.locator('[data-action=audit]').click();
+ await expect(page.locator('#dialog .audit').filter({hasText:'rebuy'}).first()).toBeVisible();
+});
+
 for(const mode of ['quick','full']){
  test((mode==='quick'?'Express':'Lendária')+': da abertura à correção, com reenvio e conferência',async({page,request},info)=>{
   const f=await fixture(request),api=fixtureApi(request,f.owner),rebuyRequests=[];

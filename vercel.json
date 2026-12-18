@@ -1,5 +1,5 @@
 {
   "framework": null,
-  "buildCommand": "npm test",
+  "buildCommand": "npm test && node scripts/isolate-preview.mjs",
   "outputDirectory": "dist"
 }

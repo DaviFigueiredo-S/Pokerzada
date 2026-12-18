@@ -13,6 +13,7 @@ const personalChips=chips=>chips.map((c,i)=>({...c,color:account()?.preferences?
 const isAdmin=()=>canWrite()&&['owner','admin'].includes(account()?.role);
 const nameKey=s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().replace(/\s+/g,' ').toLowerCase();
 const money=D.money,btn=(l,a,x='',k='')=>(writeActions.has(a)&&!canWrite())||(['count','saveFinal','finalModal'].includes(a)&&!canCount(x.match(/data-id="([^"]+)/)?.[1]))?'':'<button class="btn '+k+'" data-action="'+a+'" '+x+'>'+l+'</button>';
+repo.useLightSnapshot=true;
 let route=location.hash.slice(1)||'inicio',selectedSession=null,hallTab='finance',filters={},chartType='cumulative',excludedChartPlayers=new Set(),chartFrom='',chartTo='',retroPeriod='all',retroFrom='',retroTo='',statusText='',dialogReturn=null,roundReturn=null;
 const navs=[['inicio','⌂','Início'],['mesa','♣','Mesa ao Vivo'],['placar','♛','Placar da Noite'],['arquivo','▤','Arquivo das Pokerzadas'],['hall','♜','Hall da Fama'],['stats','↗','Estatísticas'],['retro','✧','Retrospectiva Lendária'],['jogadores','♧','Jogadores'],['tchetche','♛','Poder de TcheTche'],['config','⚙','Configurações']];
 const primaryNavs=[['inicio','⌂','Início'],['mesa','♣','Mesa ao Vivo'],['legado','♜','Legado'],['jogadores','♧','Jogadores'],['tchetche','♛','Poder do Tchetche'],['config','⚙','Configurações']];
@@ -119,8 +120,8 @@ function close(){
 }
 function dismissDialog(){
  if(!roundReturn){close();return;}
- const {sessionId,roundId,top,scrolls,expanded}=roundReturn;roundReturn=null;
- if(!report(sessionId,{focus:false})){close();return;}
+ const {sessionId,roundId,top,scrolls,expanded,reportSnapshot}=roundReturn;roundReturn=null;
+ if(!report(sessionId,{focus:false},reportSnapshot)){close();return;}
  const dialog=$('#dialog');
  $$('[data-report-session] details').forEach((details,i)=>{details.open=!!expanded[i];});
  $$('[data-report-session] .table-wrap').forEach((wrap,i)=>{wrap.scrollLeft=scrolls[i]??0;});
@@ -128,7 +129,7 @@ function dismissDialog(){
  const trigger=$$('[data-report-session] [data-action="round"]').find(el=>el.dataset.id===roundId);
  (trigger||$('#dialog-title')).focus({preventScroll:true});
 }
-async function commit(type,payload,s=current()){if(!canWrite()&&type!=='preferences'&&!(['count','final'].includes(type)&&canCount(payload.playerId,s)))throw Error('Esta ação exige permissão de organizador.');await repo.send(type,payload,s);render();}
+async function commit(type,payload,s=current(),operationId=null){if(!canWrite()&&type!=='preferences'&&!(['count','final'].includes(type)&&canCount(payload.playerId,s)))throw Error('Esta ação exige permissão de organizador.');await repo.send(type,payload,s,operationId);render();}
 function formError(form,e){form.querySelector('.error').textContent=e.message||String(e);}
 const formData=form=>Object.fromEntries(new FormData(form));
 const chipsFrom=(form,base)=>base.map((c,i)=>({...c,color:form.elements['chip'+i].value}));
@@ -231,15 +232,25 @@ function checkCards(){if(!roundDraft||!$('#card-check'))return;const winners=[..
 function profile(id){const p=D.statistics(state()).find(p=>p.id===id),sessions=state().sessions.filter(s=>s.participants.some(x=>x.playerId===id));modal(esc(p.name),'<div style="text-align:center">'+renderCharacter(p,{size:'profile'})+'<p class="help">Primeira participação válida: '+(p.first?fmtDate(p.first):'Ainda sem partidas finalizadas')+'</p></div><div class="stats-grid" style="grid-template-columns:1fr 1fr">'+metric('Partidas',p.games,p.positive+' positivas · '+p.negative+' negativas · '+p.neutral+' neutras')+metric('Resultado',netHtml(p.net),'Acumulado válido')+metric('Entradas',money(p.buyins),'Entradas iniciais')+metric('Re-buys',money(p.rebuyAmount),p.rebuys+' compras adicionais')+'</div><div class="label-value"><span>Melhor / pior noite</span><b>'+(p.best===null?'—':money(p.best)+' / '+money(p.worst))+'</b></div><div class="label-value"><span>Rodadas vencidas / empates</span><b>'+p.wins+' / '+p.ties+'</b></div>'+(id===account()?.user_id||canWrite()?btn('🎭 Meu Personagem','character','data-id="'+id+'"','ghost'):'')+btn('Editar perfil','editPlayer','data-id="'+id+'"','ghost')+'<h3 style="margin-top:25px">Histórico de participações</h3>'+(sessions.map(sessionRow).join('')||'<p class="help">Nenhuma participação.</p>'));}
 function editPlayer(id){const p=player(id);photoDraft=p.avatar||'';modal('Editar integrante','<form id="player-form" data-id="'+id+'"><label class="field">Nome ou apelido<input name="name" maxlength="60" value="'+esc(p.name)+'" required></label><p class="help">Fotografia e traje podem ser alterados no editor Meu Personagem.</p><label class="check"><input type="checkbox" name="active" '+(p.active?'checked':'')+'>Jogador ativo para novas sessões</label>'+formEnd('Salvar integrante')+'</form>');}
 
-function audit(sessionId){const list=state().audit.filter(a=>!sessionId||a.sessionId===sessionId).slice().reverse();return list.length?list.map(a=>'<div class="audit"><b>'+esc(a.type)+'</b> · '+esc(a.actor)+'<small style="display:block">'+new Date(a.at).toLocaleString('pt-BR')+(a.reason?' · '+esc(a.reason):'')+'</small><details><summary>Ver alteração</summary><pre>'+esc(JSON.stringify({antes:a.before,depois:a.after},null,2))+'</pre></details></div>').join(''):'<p class="help">Nenhuma alteração registrada.</p>';}
-function report(id,options){
- const s=state().sessions.find(x=>x.id===id);if(!s)return false;
+// Large history is only needed when opening reports or exporting.
+async function fullSnapshot(){
+ if(repo.mode!=='cloud'||!isOwner())return state();
+ const generation=repo.generation;
+ const full=await repo.request('/rest/v1/rpc/poker_snapshot',{});
+ if(generation!==repo.generation||!isOwner()||full.account?.user_id!==account()?.user_id||!Array.isArray(full.audit))throw Error('Confira a sessão antes de continuar.');
+ return full;
+}
+function audit(sessionId,history=state().audit){const list=history.filter(a=>!sessionId||a.sessionId===sessionId).slice().reverse();return list.length?list.map(a=>'<div class="audit"><b>'+esc(a.type)+'</b> · '+esc(a.actor)+'<small style="display:block">'+new Date(a.at).toLocaleString('pt-BR')+(a.reason?' · '+esc(a.reason):'')+'</small><details><summary>Ver alteração</summary><pre>'+esc(JSON.stringify({antes:a.before,depois:a.after},null,2))+'</pre></details></div>').join(''):'<p class="help">Nenhuma alteração registrada.</p>';}
+function report(id,options,snapshot=state()){
+ const history=snapshot.audit;
+ const s=snapshot.sessions.find(x=>x.id===id);if(!s)return false;
  selectedSession=id;
  modal(esc(s.name),'<div data-report-session="'+s.id+'"><div class="report-meta"><p class="help">'+fmtDate(s.startedAt)+' · Ancião: '+esc(s.ancient)+' · '+duration(s)+'</p>'+badge(s)+'</div>'+
  resultTable(s)+'<h3 class="report-rounds">Rodadas registradas</h3>'+roundList(s)+
  '<details><summary>Entradas e re-buys</summary>'+s.entries.map(e=>'<p class="help">'+esc(player(e.playerId).name)+' · '+esc(e.kind)+' · '+money(e.amount)+(e.voided?' · estornado':'')+'</p>').join('')+'</details>'+
- '<details><summary>Auditoria completa</summary>'+audit(id)+'</details><details><summary>Fechamentos anteriores ('+s.closures.length+')</summary><pre>'+esc(JSON.stringify(s.closures,null,2))+'</pre></details>'+
+ '<details><summary>Auditoria completa</summary>'+audit(id,history)+'</details><details><summary>Fechamentos anteriores ('+s.closures.length+')</summary><pre>'+esc(JSON.stringify(s.closures,null,2))+'</pre></details>'+
  '<div class="form-actions">'+btn('Abrir placar','navigate','data-route="placar"','primary')+btn('Excluir partida','deleteSession','','danger')+(s.status==='active'?btn('Cancelar sessão','cancel','','danger'):'')+'</div></div>',options);
+ $('[data-report-session]').reportSnapshot=snapshot;
  return true;
 }
 function confirmModal(title,description,action){modal(title,'<p>'+description+'</p><div class="form-actions">'+btn('Voltar','close','','ghost')+btn('Confirmar','confirmed','data-confirm="'+action+'"','primary')+'</div>');}
@@ -313,7 +324,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-acti
  else if(['void','deleteRound','reopen','cancel','deleteSession'].includes(a))reasonModal(a,id);
  else if(a==='round'){
   const reportBody=b.closest('[data-report-session]');
-  if(reportBody)roundReturn={sessionId:reportBody.dataset.reportSession,roundId:id,top:$('#dialog').scrollTop,scrolls:[...reportBody.querySelectorAll('.table-wrap')].map(w=>w.scrollLeft),expanded:[...reportBody.querySelectorAll('details')].map(d=>d.open)};
+  if(reportBody)roundReturn={reportSnapshot:reportBody.reportSnapshot,sessionId:reportBody.dataset.reportSession,roundId:id,top:$('#dialog').scrollTop,scrolls:[...reportBody.querySelectorAll('.table-wrap')].map(w=>w.scrollLeft),expanded:[...reportBody.querySelectorAll('details')].map(d=>d.open)};
   roundModal(id);
  }else if(a==='card'){const owner=$('#card-owner').value,idx=roundDraft.cards.findIndex(c=>c.rank===b.dataset.rank&&c.suit===b.dataset.suit);if(idx>=0)roundDraft.cards.splice(idx,1);else roundDraft.cards.push({rank:b.dataset.rank,suit:b.dataset.suit,owner});paintCards();}
  else if(a==='toggleMode'){b.disabled=true;await commit('mode',{mode:current().mode==='quick'?'full':'quick'});toast('Modo alterado. Todos os registros foram preservados.');}
@@ -323,9 +334,9 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-acti
  else if(a==='finish'){modalSession=D.clone(current());confirmModal('Finalizar Pokerzada?','Os valores estão conferidos. A sessão será bloqueada para alterações comuns e entrará nos rankings.','finish');}
  else if(a==='confirmed'){b.disabled=true;if(b.dataset.confirm==='finish'){await commit('finalize',{},modalSession);close();toast('Pokerzada finalizada. Mesa conferida! ♣');}if(b.dataset.confirm==='reset'){repo.resetDemo();selectedSession=null;close();render();toast('Demonstração limpa.');}}
  else if(a==='profile')profile(id);else if(a==='editPlayer')editPlayer(id);else if(a==='removePhoto'){photoDraft='';$('#photo-status').textContent='As iniciais serão usadas.';}
- else if(a==='report')report(id);else if(a==='audit')modal('Histórico de alterações',audit());
+ else if(a==='report')report(id,undefined,await fullSnapshot());else if(a==='audit')modal('Histórico de alterações',audit(null,(await fullSnapshot()).audit));
  else if(a==='hallTab'){hallTab=id;render();}
- else if(a==='backup')download(JSON.stringify({...state(),exportedAt:new Date().toISOString(),environment:repo.mode},null,2),'pokerzada-backup-'+D.localDate(new Date())+'.json');
+ else if(a==='backup')download(JSON.stringify({...await fullSnapshot(),exportedAt:new Date().toISOString(),environment:repo.mode},null,2),'pokerzada-backup-'+D.localDate(new Date())+'.json');
  else if(a==='csv'){const safe=v=>'"'+String(v??'').replace(/^[=+\-@]/,"'$&").replaceAll('"','""')+'"';const rows=[['Partida','Data','Ancião','Jogador','Investido (centavos)','Recebido (centavos)','Resultado (centavos)','Re-buys'],...D.validSessions(state()).flatMap(s=>D.results(s).map(r=>[s.name,s.startedAt,s.ancient,player(r.playerId).name,r.invested,r.final,r.net,r.rebuys]))];download('\ufeff'+rows.map(r=>r.map(safe).join(';')).join('\r\n'),'pokerzada-resultados.csv','text/csv;charset=utf-8');}
  else if(a==='reset')confirmModal('Limpar demonstração?','Somente os registros de teste deste navegador serão removidos. Exporte um backup se quiser preservá-los.','reset');
  else if(a==='pending')modal('Envio pendente','<p class="help">Operação: '+esc(repo.pending?.type)+' · Jogador: '+esc(repo.pending?.payload?.playerId?player(repo.pending.payload.playerId).name:'Mesa')+'. Uma tentativa pode ter chegado ao servidor sem resposta. Reenviar a mesma operação é seguro: seu identificador impede duplicação. Se houver conflito, atualize os dados antes de refazer.</p><div class="form-actions">'+btn('Conferir e descartar tentativa','discardPending','','ghost')+btn('Reenviar mesma operação','retry','','primary')+'</div>');
@@ -348,12 +359,25 @@ document.addEventListener('submit',async e=>{const f=e.target;if(!f.id)return;e.
   await commit('create',{id,name:p.name,ancient:p.ancient,mode:p.mode,variant:p.variant,buyin:stake(p.buyin,'Entrada inicial'),rebuy:stake(p.rebuy,'Recompra'),startedAt:new Date(p.startedAt).toISOString(),players,chips:chipsFrom(f,state().settings.chips)},null);
   selectedSession=id;close();route='mesa';location.hash=route;render();
  }
- else if(f.id==='rebuy-form'){await commit('rebuy',{playerId:f.dataset.player,amount:D.cents(p.amount)},modalSession);seat(f.dataset.player);$('#dialog').classList.remove('pulse');void $('#dialog').offsetWidth;$('#dialog').classList.add('pulse');toast('Re-buy registrado.');}
+ else if(f.id==='rebuy-form'){
+  // Same form after an ambiguous network result = same operation, even after online recovery.
+  const amount=D.cents(p.amount);
+  f.operationId??=D.uuid();
+  await commit('rebuy',{playerId:f.dataset.player,amount},modalSession,f.operationId);
+  if(!f.isConnected)return;
+  seat(f.dataset.player);$('#dialog').classList.remove('pulse');void $('#dialog').offsetWidth;$('#dialog').classList.add('pulse');toast('Re-buy registrado.');}
 
  else if(f.id==='count-form'){updateCount(true);await countWriter.flush();close();toast('Contagem e valor recebido salvos.');}
  else if(f.id==='amount-form'){const signed=String(p.amount).trim().startsWith('-'),amount=D.cents(String(p.amount).trim().replace(/^[-+]/,''))*(signed?-1:1);if(f.dataset.type==='final'&&amount<0)throw Error('O valor final não pode ser negativo.');await commit(f.dataset.type,{amount,playerId:f.dataset.player,reason:p.reason},modalSession);close();toast('Registro salvo.');}
  else if(f.id==='reason-form'){await commit(f.dataset.type,{reason:p.reason,entryId:f.dataset.id,roundId:f.dataset.id},modalSession);if(['deleteSession','restoreSession'].includes(f.dataset.type)){selectedSession=null;route='arquivo';location.hash=route;render();}close();toast('Alteração registrada na auditoria.');}
- else if(f.id==='round-form'){await commit('round',{...roundDraft,winners:new FormData(f).getAll('winners'),hand:p.hand},modalSession);dismissDialog();toast('Rodada registrada. O caixa não foi alterado.');}
+ else if(f.id==='round-form'){await commit('round',{...roundDraft,winners:new FormData(f).getAll('winners'),hand:p.hand},modalSession);
+  if(roundReturn){
+   const back=roundReturn;
+   try{back.reportSnapshot=await fullSnapshot();}
+   catch(e){close();toast('Rodada salva. Reabra o relatório para atualizar a auditoria.');return;}
+   if(back!==roundReturn)return;
+  }
+  dismissDialog();toast('Rodada registrada. O caixa não foi alterado.');}
  else if(f.id==='player-form'){if(state().players.some(x=>x.accountId&&x.id!==f.dataset.id&&nameKey(x.name)===nameKey(p.name)))throw Error('Esse nome já está registrado. Escolha outro para continuar.');await commit('player',{id:f.dataset.id||D.uuid(),name:p.name,avatar:photoDraft,active:!!p.active},null);close();toast('Perfil salvo.');}
  else if(f.id==='preferences-form'){const payload={chips:chipsFrom(f,state().settings.chips),reducedMotion:!!p.reducedMotion};if(repo.mode==='demo'){repo.state.account.preferences=payload;localStorage.setItem('pokerzada-demo-v1',JSON.stringify(repo.state));render();}else await commit('preferences',payload,null);toast('Suas cores foram salvas.');}
  else if(f.id==='settings-form'){await commit('settings',{buyin:D.cents(p.buyin),rebuy:D.cents(p.rebuy),chips:chipsFrom(f,state().settings.chips),reducedMotion:!!p.reducedMotion,achievements:!!p.achievements},null);toast('Preferências salvas.');}
