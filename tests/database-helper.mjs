@@ -11,7 +11,7 @@ export async function database({beforeLatest=false}={}){
  `);
  await db.exec(await readFile(new URL('../supabase/001_schema.sql',import.meta.url),'utf8'));
  const files=(await readdir(new URL('../supabase/migrations/',import.meta.url))).filter(x=>x.endsWith('.sql')).sort();
- for(const f of files){if(beforeLatest&&(f.includes('legado_personagens')||f.startsWith('20261217')))continue;await db.exec(await readFile(new URL('../supabase/migrations/'+f,import.meta.url),'utf8'));}
+ for(const f of files){if(beforeLatest&&(f.includes('legado_personagens')||f>='20261217'))continue;await db.exec(await readFile(new URL('../supabase/migrations/'+f,import.meta.url),'utf8'));}
  return db;
 }
 export async function user(db,name,{role='member',approved=true}={}){

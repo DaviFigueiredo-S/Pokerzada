@@ -94,9 +94,99 @@ test('Comandos sob concorrência lógica (PGlite, revisões compartilhadas)', as
     await command(db,member,'count',{playerId:member,expectedCountRevision:2,quantities:[0,0,0,0,5],useFinal:true},restored);
   });
 
+  const forward = await readFile(new URL('../supabase/migrations/20261217235500_command_concurrency.sql',import.meta.url),'utf8');
+  const upgrade = await readFile(new URL('../supabase/migrations/20261218163000_legacy_open_revision.sql',import.meta.url),'utf8');
+  const rollback = await readFile(new URL('../scripts/rollback-concorrencia.sql',import.meta.url),'utf8');
+  const audit = async c => (await db.query('select data from public.poker_audit where id=$1',[c.id])).rows[0].data;
+  const count = {playerId:member,quantities:[0,0,0,0,5],useFinal:true,expectedCountRevision:0};
+
+  await t.test('Auditoria de contagem e valor final conserva a revisão realmente anterior', async () => {
+    let before = await create();
+    for(const [type,payload] of [['count',count],['final',{playerId:member,amount:600,expectedCountRevision:1}]]){
+      const receipt = await command(db,member,type,payload,before);
+      const record = await audit(receipt), after = await session(db,before.id);
+      assert.deepEqual(record.before,before);
+      assert.deepEqual(record.after,after);
+      before = after;
+    }
+  });
+
+  await t.test('Mesas herdadas preservam o período de abertura, inclusive restauração sem fechamento', async () => {
+    await db.exec(rollback);
+    const ordinary = await create(), deleted = await create(), old = await create();
+    const restore = async s => {
+      await command(db,owner,'deleteSession',{reason:'teste'},s);
+      await command(db,owner,'restoreSession',{reason:'teste'},await session(db,s.id));
+      return session(db,s.id);
+    };
+    const restored = await restore(deleted);
+    for(const playerId of [owner,org,member]){
+      await command(db,owner,'final',{playerId,amount:500,expectedCountRevision:0},old);
+    }
+    const closing = await session(db,old.id);
+    await command(db,owner,'finalize',{},closing);
+    const closed = await session(db,old.id);
+    await command(db,owner,'reopen',{reason:'revisão'},closed);
+    const reopened = await session(db,old.id);
+    await command(db,org,'rebuy',purchase,reopened);
+    const previous = await session(db,old.id);
+    await assert.rejects(db.exec(upgrade),/Versão inesperada/);
+    await db.exec(forward);
+    await db.exec(upgrade);
+    assert.deepEqual(await session(db,old.id),previous);
+    assert.deepEqual(await session(db,deleted.id),restored);
+    await command(db,owner,'rebuy',purchase,ordinary);
+    await command(db,org,'rebuy',purchase,ordinary);
+    assert.equal((await session(db,ordinary.id)).entries.length,5);
+    await assert.rejects(command(db,member,'count',{...count,expectedCountRevision:1},closing),{code:'40001'});
+    await assert.rejects(command(db,org,'round',play(),closed),{code:'40001'});
+    const valid = await command(db,member,'final',{playerId:member,amount:600,expectedCountRevision:1},reopened);
+    assert.deepEqual((await audit(valid)).before,previous);
+    assert.equal((await session(db,old.id)).openRevision,reopened.revision);
+    await assert.rejects(command(db,org,'rebuy',purchase,deleted),{code:'40001'});
+    await assert.rejects(command(db,org,'round',play(),deleted),{code:'40001'});
+    await assert.rejects(command(db,member,'count',count,deleted),{code:'40001'});
+    assert.deepEqual(await session(db,deleted.id),restored);
+    const receipt = await command(db,org,'rebuy',purchase,restored);
+    assert.deepEqual((await audit(receipt)).before,restored);
+    await command(db,owner,'round',play(),restored);
+    await command(db,member,'count',count,restored);
+    assert.equal((await session(db,deleted.id)).openRevision,restored.revision);
+    assert.equal((await replay(org,receipt)).duplicate,true);
+  });
+
+  await t.test('Uma restauração ou reabertura durante rollback invalida o marcador anterior', async () => {
+    const s = await create(), read = () => session(db,s.id);
+    const restore = async () => {
+      await command(db,owner,'deleteSession',{reason:'teste'},await read());
+      await command(db,owner,'restoreSession',{reason:'teste'},await read());
+    };
+    await restore();
+    for(const playerId of [owner,org,member]){
+      await command(db,owner,'final',{playerId,amount:500,expectedCountRevision:0},await read());
+    }
+    const first = await read();
+    await db.exec(rollback);
+    await restore();
+    const second = await read();
+    await db.exec(forward);
+    await db.exec(upgrade);
+    await assert.rejects(command(db,org,'rebuy',purchase,first),{code:'40001'});
+    await command(db,owner,'round',play(),second);
+    await command(db,org,'round',play(),second);
+    const third = await read();
+    await db.exec(rollback);
+    await command(db,owner,'finalize',{},third);
+    await command(db,owner,'reopen',{reason:'teste'},await read());
+    const fourth = await read();
+    await db.exec(forward);
+    await db.exec(upgrade);
+    await assert.rejects(command(db,org,'rebuy',purchase,third),{code:'40001'});
+    await command(db,org,'rebuy',purchase,fourth);
+    assert.equal((await read()).openRevision,fourth.revision);
+  });
+
   await t.test('Rollback, comandos antigos e reaplicação preservam partidas e restrições', async () => {
-    const forward = await readFile(new URL('../supabase/migrations/20261217235500_command_concurrency.sql',import.meta.url),'utf8');
-    const rollback = await readFile(new URL('../scripts/rollback-concorrencia.sql',import.meta.url),'utf8');
     const definition = async () => (await db.query("select pg_get_functiondef('poker_private.poker_command_before_legacy(jsonb)'::regprocedure) as source")).rows[0].source;
     const current = await definition();
     const s = await create();
@@ -111,6 +201,8 @@ test('Comandos sob concorrência lógica (PGlite, revisões compartilhadas)', as
     const pre = await session(db,s.id);
     assert.equal(pre.rounds[0].revision,undefined);
     await db.exec(forward);
+    await db.exec(upgrade);
+    await db.exec(upgrade);
     assert.equal(await definition(),current);
     await command(db,owner,'rebuy',purchase,pre);
     await assert.rejects(command(db,org,'round',legacy,pre),{code:'40001'});

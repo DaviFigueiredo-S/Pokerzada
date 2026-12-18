@@ -12,8 +12,37 @@ export class Repository{
  async characterRead(playerId){return this.request('/functions/v1/poker-profile',{action:'read',playerId});}
  async characterSave(playerId,payload){const result=await this.request('/functions/v1/poker-profile',{action:'save',playerId,...payload});await this.load().catch(()=>this.status('Personagem salvo. Aguardando atualização da tela.'));return result;}
  async changePassword(currentPassword,password,confirmPassword){await this.request('/functions/v1/poker-auth',{action:'password',currentPassword,password,confirmPassword});await this.load();}
- async login(username,password){const a=await this.request('/functions/v1/poker-auth',{action:'login',username,password},false);this.auth=a;this.saveAuth();try{await this.activate();}catch(e){this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);this.changed();throw e;}}
- async resume(){const saved=read(sessionStorage,AUTH);if(!saved?.session||saved.project!==this.config.supabaseUrl)return false;this.auth=saved.session;try{await this.refreshToken();}catch(e){if(!temporary(e)){this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);return false;}this.status('Conexão instável • tentando renovar a sessão');}try{await this.activate();return true;}catch{this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);return false;}}
+ async login(username,password){
+  // A nova entrada deve prevalecer mesmo se a renovação anterior terminar primeiro.
+  if(this.resuming){
+   this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);
+  }
+  const generation=this.generation;
+  const session=await this.request('/functions/v1/poker-auth',{action:'login',username,password},false);
+  if(generation!==this.generation)throw Error('Sessão alterada.');
+  this.auth=session;this.saveAuth();
+  let active;
+  try{active=await this.activate();}
+  catch(e){this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);this.changed();throw e;}
+  if(!active)throw Error('Sessão alterada.');
+ }
+ async resume(){
+  const saved=read(sessionStorage,AUTH),generation=this.generation;
+  if(!saved?.session||saved.project!==this.config.supabaseUrl)return false;
+  const attempt=this.resuming={};
+  this.auth=saved.session;
+  try{
+   try{await this.refreshToken();}
+   catch(e){
+    if(generation!==this.generation)return false;
+    if(!temporary(e))throw e;
+    this.status('Conexão instável • tentando renovar a sessão');
+   }
+   if(generation!==this.generation)return false;
+   return await this.activate();
+  }catch{this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);return false;}
+  finally{if(this.resuming===attempt)this.resuming=null;}
+ }
  get countDraftPrefix(){return 'pokerzada-count-v1:'+this.mode+':'+this.config.supabaseUrl+':'+(this.auth?.user?.id||'demo')+':';}
  countDraft(sid,pid){
   const key=this.countDraftPrefix+sid+':'+pid;
@@ -72,8 +101,14 @@ export class Repository{
   globalThis.document?.addEventListener?.('visibilitychange',this.onVisible);
   window.addEventListener?.('online',this.resumeChannel);
   this.subscribe();
-  try{await this.load();}catch(e){if(!temporary(e))throw e;this.status('Conexão instável • tentando carregar os dados');}
-  if(this.pending&&generation===this.generation)await this.reconcilePending().catch(e=>this.status(e.message));
+  try{await this.load();}
+  catch(e){
+   if(generation!==this.generation)return false;
+   if(!temporary(e))throw e;
+   this.status('Conexão instável • tentando carregar os dados');
+  }
+  if(this.pending&&generation===this.generation)await this.reconcilePending().catch(e=>{if(generation===this.generation)this.status(e.message);});
+  return generation===this.generation;
  }
  poll(fresh=false){
   const generation=this.generation;
@@ -102,6 +137,7 @@ export class Repository{
   }
   let response;try{response=await fetch(this.config.supabaseUrl+path,{method:body?'POST':'GET',headers:{apikey:this.config.publishableKey,'Content-Type':'application/json',...(authorize?{Authorization:'Bearer '+this.auth?.access_token}:{})},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(path.includes('poker_command')?45000:30000)});}catch(cause){const error=Error(cause?.name==='TimeoutError'||cause?.name==='AbortError'?'O servidor demorou a responder. Sua tentativa será conferida antes de qualquer reenvio.':'Não foi possível conectar ao servidor. Verifique a conexão e tente novamente.');error.transient=true;throw error;}const data=await response.json().catch(()=>{if(response.ok&&response.status!==204)throw Object.assign(Error('Resposta incompleta do servidor.'),{transient:true});return {};});if(!response.ok){const error=Error(data.message||data.error_description||data.msg||'Não foi possível acessar o banco.');error.httpStatus=response.status;error.code=data.code;throw error;}return data;}
  async snapshot(light,generation){
+  const atStart=this.state;
   let state;
   if(light&&!this.lightUnavailable){
    try{state=await this.request('/rest/v1/rpc/poker_snapshot_light',{});}
@@ -115,6 +151,15 @@ export class Repository{
   if(generation!==this.generation||this.mode!=='cloud'||light!==this.useLightSnapshot)return this.state;
   if(!Number.isSafeInteger(state?.revision))throw Object.assign(Error('Resposta incompleta do banco.'),{transient:true});
   if(this.state&&state.revision<this.state.revision)return this.state;
+  // Uma leitura em voo pode preceder uma atualização recebida pelo canal.
+  // Nunca reinserir mesas ausentes da resposta (remoção ou perda de acesso).
+  if(light&&this.state!==atStart&&this.state?.sessions&&state.sessions){
+   const live=new Map(this.state.sessions.map(s=>[s.id,s]));
+   state.sessions=state.sessions.map(s=>{
+    const newer=live.get(s.id);
+    return newer?.revision>s.revision?newer:s;
+   });
+  }
   const changed=JSON.stringify(this.state)!==JSON.stringify(state);
   this.state=state;
   this.status('Sincronizado • '+new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}));
@@ -189,7 +234,11 @@ export class Repository{
    }
    if(this.generation!==generation)throw Error('Sessão alterada.');
    this.clearPending(key,cmd);
-   await this.load().catch(()=>{if(this.generation===generation)this.status('Salvo. Aguardando conexão para atualizar a tela.');});
+   const visible=await this.confirmTable(cmd,generation);
+   if(this.generation===generation){
+    if(visible)this.status('Sincronizado • '+new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'}));
+    else await this.load().catch(()=>{if(this.generation===generation)this.status('Salvo. Aguardando conexão para atualizar a tela.');});
+   }
    if(this.generation!==generation)throw Error('Sessão alterada.');
    return this.state;
   }finally{if(this.generation===generation)this.sending=false;}
@@ -222,6 +271,60 @@ export class Repository{
   const cmd=this.pending,key=this.pendingKey,generation=this.generation;
   await this.load();
   if(cmd&&this.generation===generation&&this.pending===cmd&&!this.sending&&!this.reconciling){this.clearPending(key,cmd);this.changed();}
+ }
+ // Somente a linha completa, confirmada pelo PostgreSQL e já visível para a conta.
+ // Outros eventos precisam da leitura autenticada para filtrar acesso e exclusões.
+ queueTable(data){
+  if(!this.useLightSnapshot||this.lightUnavailable||data?.schema!=='public'||data.table!=='poker_sessions'||
+     data.type!=='UPDATE'||data.errors?.length)return false;
+  const row=data.record?.data,account=this.state?.account;
+  if(!row||!account?.approved||!account.active||account.must_change_password||account.user_id!==this.auth?.user?.id||
+     !row.name||!row.mode||!row.variant||!row.startedAt||row.id!==data.record.id||row.status!=='active'||row.deletedAt||!Number.isSafeInteger(row.revision)||
+     !['participants','chips','entries','counts','rounds','cashAdjustments','closures'].every(key=>Array.isArray(row[key]))||
+     !row.finals||typeof row.finals!=='object')return false;
+  const old=this.state.sessions?.find(s=>s.id===row.id);
+  if(!old||old.status!=='active'||old.deletedAt)return false;
+  if(row.revision<=old.revision)return true;
+  this.liveTables??=new Map();
+  if((this.liveTables.get(row.id)?.revision??0)<row.revision)this.liveTables.set(row.id,row);
+  return true;
+ }
+ flushTables(){
+  const rows=this.liveTables;
+  this.liveTables=null;
+  if(!rows||!this.state?.sessions||!this.useLightSnapshot)return;
+  let changed=false;
+  const sessions=this.state.sessions.map(s=>{
+   const newer=rows.get(s.id);
+   if(!newer||s.status!=='active'||s.deletedAt||newer.revision<=s.revision)return s;
+   changed=true;return newer;
+  });
+  if(changed){
+   this.state={...this.state,sessions};
+   this.tableReceipt?.();
+   this.changed();
+  }
+ }
+ async confirmTable(cmd,generation){
+  const rebuy=cmd.type==='rebuy',newRound=cmd.type==='round'&&cmd.payload.expectedRoundRevision===-1;
+  if(!(rebuy||newRound)||!this.useLightSnapshot||this.ws?.readyState!==1)return false;
+  const seen=()=>{
+   const s=this.state?.sessions?.find(row=>row.id===cmd.sessionId);
+   if(!s||s.revision<=cmd.expectedRevision)return false;
+   return rebuy?s.entries.some(e=>e.id===cmd.id):s.rounds.some(r=>r.id===cmd.payload.id);
+  };
+  // O canal pode chegar depois do HTTP. Libere o formulário assim que o ID
+  // aparecer e use a consulta autenticada se o evento não chegar a tempo.
+  if(seen())return true;
+  return new Promise(resolve=>{
+   const finish=(abort=false)=>{
+    const confirmed=generation===this.generation&&seen();
+    if(!confirmed&&!abort)return;
+    clearTimeout(timer);this.tableReceipt=null;resolve(confirmed);
+   };
+   const timer=setTimeout(()=>finish(true),850);
+   this.tableReceipt=finish;
+  });
  }
  subscribe(){
   if(this.mode!=='cloud'||!this.auth||this.ws?.readyState<=1)return;
@@ -261,21 +364,28 @@ export class Repository{
    if(data?.event==='phx_reply'&&data.ref===waitingForHeartbeat){waitingForHeartbeat=null;return;}
    if(data?.topic!==topic)return;
    if(data.event==='phx_error'||data.event==='phx_close'||data.payload?.status==='error'){reconnect();return;}
-   if(data.event==='phx_reply'&&data.ref==='1'&&data.payload?.status==='ok'){
+   const joined=data.event==='phx_reply'&&data.ref==='1'&&data.payload?.status==='ok';
+   if(joined){
     clearTimeout(this.joinTimer);
     this.reconnectAttempts=0;
-    // Captura também o intervalo entre a leitura inicial e a inscrição.
-    this.poll(true);
    }
-   if(data.event==='postgres_changes'){
+   // O canal pode abrir antes da inscrição no banco. Agrupe os dois avisos
+   // quando próximos e confira a mesa novamente se a inscrição vier depois.
+   const subscribed=data.event==='system'&&data.payload?.status==='ok'&&data.payload.extension==='postgres_changes';
+   if(joined||subscribed||data.event==='postgres_changes'){
+    if(joined||subscribed||!this.queueTable(data.payload?.data))this.needsPoll=true;
     if(!this.eventTimer)this.eventTimer=setTimeout(()=>{
-     this.eventTimer=null;if(generation===this.generation)this.poll(true);
+     this.eventTimer=null;
+     if(generation!==this.generation)return;
+     this.flushTables();
+     if(this.needsPoll){this.needsPoll=false;this.poll(true);}
     },80);
    }
   };
  }
  disconnect(){
-  this.generation++;this.loading=null;this.nextLoad=null;this.reconciling=null;
+  this.liveTables=null;this.needsPoll=false;
+  this.generation++;this.tableReceipt?.(true);this.loading=null;this.nextLoad=null;this.reconciling=null;
   this.sending=false;this.refreshing=null;this.pendingQueue=[];this.pendingStorageKey=null;this.lastSignature=null;
   this.lightUnavailable=false;this.reconnectAttempts=0;
   clearInterval(this.timer);clearInterval(this.tokenTimer);clearInterval(this.heartbeat);
@@ -284,7 +394,12 @@ export class Repository{
   if(this.resumeChannel)window.removeEventListener?.('online',this.resumeChannel);
   this.ws?.close();this.ws=null;
  }
- async logout(){if(this.mode==='cloud')await this.request('/auth/v1/logout',{}).catch(()=>{});this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);this.pending=null;}
+ async logout(){
+  const generation=this.generation;
+  if(this.mode==='cloud')await this.request('/auth/v1/logout',{}).catch(()=>{});
+  if(generation!==this.generation)return;
+  this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);this.pending=null;
+ }
  resetDemo(){if(this.mode!=='demo')throw Error('Disponível somente na demonstração.');const next=initialState();localStorage.setItem(DEMO,JSON.stringify(next));this.state=next;this.changed();}
  restoreDemo(data){if(this.mode!=='demo')throw Error('Disponível somente na demonstração.');const next=validateBackup(data);next.account=initialState().account;next.accounts=[];localStorage.setItem(DEMO,JSON.stringify(next));this.state=next;this.changed();}
 }

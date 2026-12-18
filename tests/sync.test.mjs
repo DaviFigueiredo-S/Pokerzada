@@ -142,6 +142,174 @@ test('uma resposta tardia de renovação não restaura credenciais após descone
  auth.resolve({access_token:'expired'});await refreshing;
  assert.equal(repo.auth,null);assert.equal(sessionStorage.length,0);
 });
+for(const step of ['renovação recusada','renovação concluída','leitura recusada']){
+ test('restauração atrasada não substitui login mais recente — '+step,async t=>{
+  const repo=setup(),late=Promise.withResolvers(),fresh={user:{id:'new'},access_token:'new'};
+  repo.saveAuth();
+  repo.subscribe=()=>{};
+  t.after(()=>repo.disconnect());
+  let snapshots=0;
+  repo.request=async path=>{
+   if(path.includes('poker-auth'))return fresh;
+   if(path.includes('refresh_token'))return step==='leitura recusada'?repo.auth:late.promise;
+   if(++snapshots===1&&step==='leitura recusada')return late.promise;
+   return {revision:3};
+  };
+  const restoring=repo.resume();
+  await turn();
+  await repo.login('new','test');
+  const generation=repo.generation;
+  if(step==='renovação concluída')late.resolve({user:{id:'old'},access_token:'old'});
+  else late.reject(Object.assign(Error('expired'),{httpStatus:401}));
+  assert.equal(await restoring,false);
+  assert.equal(repo.auth,fresh);
+  assert.equal(repo.generation,generation);
+  assert.equal(repo.state.revision,3);
+  assert.equal(JSON.parse(sessionStorage.getItem('pokerzada-auth-v1')).session.user.id,'new');
+ });
+}
+
+test('login explícito prevalece quando a renovação automática termina primeiro',async t=>{
+ const repo=setup(),auth=Promise.withResolvers(),refresh=Promise.withResolvers();
+ repo.saveAuth();repo.subscribe=()=>{};t.after(()=>repo.disconnect());
+ repo.request=async path=>path.includes('poker-auth')?auth.promise:path.includes('refresh_token')?refresh.promise:{revision:4};
+ const restoring=repo.resume();
+ const login=repo.login('new','test');
+ refresh.resolve({user:{id:'old'},access_token:'old'});
+ await turn();
+ auth.resolve({user:{id:'new'},access_token:'new'});
+ await login;
+ assert.equal(await restoring,false);
+ assert.equal(repo.auth.user.id,'new');
+ assert.equal(JSON.parse(sessionStorage.getItem('pokerzada-auth-v1')).session.user.id,'new');
+});
+
+test('segunda resposta de saída atrasada não encerra uma sessão posterior',async t=>{
+ const repo=setup(),late=Promise.withResolvers();
+ repo.subscribe=()=>{};t.after(()=>repo.disconnect());
+ let calls=0;
+ repo.request=async path=>path.includes('logout')?(calls++?late.promise:{}):path.includes('poker-auth')?{user:{id:'new'},access_token:'new'}:{revision:5};
+ const first=repo.logout(),second=repo.logout();
+ await first;await repo.login('new','test');
+ late.resolve({});await second;
+ assert.equal(repo.auth?.user.id,'new');
+ assert.equal(repo.state?.revision,5);
+});
+
+test('resposta de login tardia não reaproveita credenciais em outro projeto',async t=>{
+ const repo=setup(),late=Promise.withResolvers();
+ repo.subscribe=()=>{};
+ t.after(()=>repo.disconnect());
+ repo.request=async path=>path.includes('poker-auth')?late.promise:{revision:1};
+ const login=repo.login('old','test');
+ await repo.connect({supabaseUrl:'https://outro.supabase.co',publishableKey:'mock2'});
+ late.resolve({user:{id:'old'},access_token:'old'});
+ await assert.rejects(login,/Sessão alterada/);
+ assert.equal(repo.auth,null);
+ assert.equal(sessionStorage.length,0);
+});
+
+function realtimeTable(t){
+ const repo=setup(),topic='realtime:pokerzada',previous=globalThis.WebSocket;
+ t.mock.timers.enable({apis:['setTimeout','setInterval']});
+ globalThis.WebSocket=class{readyState=1;send(){}close(){}};
+ t.after(()=>{repo.disconnect();globalThis.WebSocket=previous;});
+ const table=(revision=1)=>({id:'s',status:'active',mode:'full',variant:'texas',startedAt:'2026-12-18',name:'QA',ancient:'QA',buyin:500,rebuy:500,revision,participants:[],entries:[],rounds:[],counts:[],cashAdjustments:[],closures:[],chips:[],finals:{}});
+ const snapshot=(revision=1)=>({revision,account:{user_id:'user1',approved:true,active:true},sessions:[table(revision)]});
+ const frame=(data,extra={})=>repo.ws.onmessage({data:JSON.stringify({topic,event:'postgres_changes',payload:{data:{schema:'public',table:'poker_sessions',type:'UPDATE',record:{id:'s',data},...extra}}})});
+ repo.useLightSnapshot=true;repo.state=snapshot();repo.subscribe();repo.ws.onopen();
+ return {repo,table,snapshot,frame,tick:async(ms=100)=>{t.mock.timers.tick(ms);await turn();}};
+}
+
+test('uma rajada de dez atualizações completas usa a versão mais recente sem dez leituras',async t=>{
+ const {repo,table,snapshot,frame,tick}=realtimeTable(t);
+ let reads=0,renders=0;
+ repo.request=async()=>{reads++;return snapshot(1);};repo.changed=()=>renders++;
+ for(const n of [2,3,5,4,6,7,8,10,11,9])frame(table(n));
+ await tick();
+ assert.equal(repo.state.sessions[0].revision,11);assert.equal(renders,1);assert.equal(reads,0);
+ frame(table(8));await tick();
+ assert.equal(repo.state.sessions[0].revision,11);assert.equal(renders,1);
+});
+
+test('uma consulta iniciada antes do evento não faz a mesa regredir',async t=>{
+ const {repo,table,snapshot,frame,tick}=realtimeTable(t);
+ const pending=Promise.withResolvers();repo.request=()=>pending.promise;
+ const loading=repo.load();frame(table(4));await tick();
+ assert.equal(repo.state.sessions[0].revision,4);
+ pending.resolve(snapshot(2));await loading;
+ assert.equal(repo.state.sessions[0].revision,4);
+ repo.request=async()=>({...snapshot(5),sessions:[]});
+ await repo.load();assert.deepEqual(repo.state.sessions,[]);
+ frame(table(6));await tick();assert.deepEqual(repo.state.sessions,[]);
+});
+
+test('evento incompleto, removido, de outra tabela ou com erro exige consulta autenticada',async t=>{
+ const {repo,table,snapshot,frame,tick}=realtimeTable(t);
+ let reads=0;repo.request=async()=>snapshot(++reads+1);
+ for(const [data,extra] of [[{id:'s',revision:100,status:'active'}],[{...table(100),startedAt:undefined,mode:undefined,name:undefined}],[{...table(100),deletedAt:'2026-12-18'}],[table(100),{table:'poker_players'}],[table(100),{errors:['oversize']}],[table(100),{type:'DELETE'}]]){
+  frame(data,extra);await tick();
+  assert.equal(repo.state.sessions[0].revision,reads+1);
+ }
+ assert.equal(reads,6);
+ frame(table(101));repo.disconnect();await tick();
+ assert.equal(repo.state.sessions[0].revision,7);
+});
+
+test('confirmação de escrita e linha recebida pelo canal dispensam busca apenas para o ID correto',async t=>{
+ const {repo,table,snapshot,frame,tick}=realtimeTable(t);
+ let reads=0;
+ repo.request=async path=>{
+  if(path.endsWith('poker_command'))return {ok:true};
+  reads++;return snapshot(5);
+ };
+ const send=repo.send('rebuy',{amount:500},table(1),'intent');
+ await turn();frame({...table(2),entries:[{id:'intent',kind:'rebuy',amount:500}]});await tick(300);await send;
+ assert.equal(reads,0);assert.equal(repo.pending,null);assert.equal(repo.state.sessions[0].revision,2);
+ const other=repo.send('rebuy',{amount:600},table(2),'different');
+ await turn();frame({...table(3),entries:[{id:'intent',kind:'rebuy',amount:500}]});await tick(1000);await other;
+ assert.equal(reads,1);assert.equal(repo.state.sessions[0].revision,5);
+});
+
+test('a mesa confirmada depois de 500 ms libera o envio sem nova consulta',async t=>{
+ const {repo,table,snapshot,frame,tick}=realtimeTable(t);
+ let reads=0;repo.request=async path=>path.endsWith('poker_command')?{ok:true}:(reads++,snapshot(4));
+ const command=repo.send('round',{id:'hand'},table(1),'new');
+ await turn();await tick(500);
+ frame({...table(2),rounds:[{id:'hand',revision:1}]});await tick();await command;
+ assert.equal(reads,0);assert.equal(repo.state.sessions[0].revision,2);
+});
+
+test('a saída durante a confirmação não inicia outra consulta ou atualiza a nova conta',async t=>{
+ const {repo,table,tick}=realtimeTable(t);
+ repo.request=async path=>{assert.ok(path.endsWith('poker_command'));return {ok:true};};
+ const command=repo.send('rebuy',{amount:500},table(1),'intent');
+ await turn();const rejected=assert.rejects(command,/Sessão alterada/);
+ repo.disconnect();await turn();assert.equal(repo.tableReceipt,null);await tick(1000);
+ await rejected;
+});
+
+test('a inscrição PostgreSQL tardia recupera mudança entre o aceite do canal e o início dos eventos',async t=>{
+ const repo=setup(),topic='realtime:pokerzada';
+ t.mock.timers.enable({apis:['setTimeout','setInterval']});
+ const previous=globalThis.WebSocket;
+ globalThis.WebSocket=class{readyState=1;send(){}close(){}};
+ t.after(()=>{repo.disconnect();globalThis.WebSocket=previous;});
+ let revision=1,reads=0;
+ repo.request=async()=>{reads++;return {revision};};
+ await repo.activate();
+ const emit=(event,payload,ref)=>repo.ws.onmessage({data:JSON.stringify({topic,event,payload,ref})});
+ repo.ws.onopen();
+ emit('phx_reply',{status:'ok'},'1');
+ t.mock.timers.tick(100);await turn();
+ assert.equal(repo.state.revision,1);
+ revision=2;
+ emit('system',{status:'ok',extension:'postgres_changes'});
+ t.mock.timers.tick(100);await turn();
+ assert.equal(repo.state.revision,2);
+ assert.equal(reads,3);
+});
+
 test('socket rejeitado, reconexão, token, eventos em rajada e limpeza',async t=>{
  const repo=setup(),sockets=[];
  t.mock.timers.enable({apis:['setTimeout','setInterval']});
@@ -165,7 +333,8 @@ test('socket rejeitado, reconexão, token, eventos em rajada e limpeza',async t=
  first.receive('phx_reply',{status:'error'},'1');
  t.mock.timers.tick(1000);assert.equal(sockets.length,2);
  const current=sockets[1];current.open();current.receive('phx_reply',{status:'ok'},'1');
- await turn();assert.equal(reads,2);
+ current.receive('system',{status:'ok',extension:'postgres_changes'});
+ t.mock.timers.tick(100);await turn();assert.equal(reads,2);
  await Promise.all([repo.refreshToken(),repo.refreshToken()]);
  assert.equal(refreshes,1);
  assert.equal(current.sent.at(-1).payload.access_token,'new');
