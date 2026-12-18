@@ -19,6 +19,25 @@ function setup(){
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 const session={id:'s',revision:3,rounds:[{id:'existing',revision:7},{id:'legacy'}]};
 
+test('duas abas conservam rascunhos diferentes e uma confirmação não limpa a outra',()=>{
+ const a=setup(),tabA=globalThis.sessionStorage;
+ const b=new Repository(),tabB=storage();
+ b.mode=a.mode;b.auth=a.auth;
+ const draft=n=>({sessionId:'s',playerId:'p',revision:3,countRevision:0,quantities:[n]});
+ a.saveCountDraft('s','p',draft(5));
+ globalThis.sessionStorage=tabB;
+ b.saveCountDraft('s','p',draft(7));
+ globalThis.sessionStorage=tabA;
+ assert.deepEqual(a.countDraft('s','p'),draft(5));
+ a.saveCountDraft('s','p',null);
+ globalThis.sessionStorage=tabB;
+ assert.deepEqual(b.countDraft('s','p'),draft(7));
+ globalThis.sessionStorage=storage();
+ assert.deepEqual(b.countDraft('s','p'),draft(7));
+ b.saveCountDraft('s','p',null);
+ assert.equal(b.countDraft('s','p'),null);
+});
+
 test('rodada nova, edição, legado e exclusão enviam a revisão correspondente',async()=>{
  const repo=setup();
  repo.execute=async cmd=>cmd.payload.expectedRoundRevision;

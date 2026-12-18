@@ -67,7 +67,7 @@ function score(){
  const validation='<div class="validation '+(t.difference||t.missing?'warn':'')+'">'+check+'<div class="help">Investido '+money(t.invested)+' − recebido '+money(t.received)+' − ajustes de caixa '+money(t.adjustments)+' = '+money(t.difference)+'</div></div>';
  const rows=s.participants.map(p=>{
   const id=p.playerId,v=s.finals[id],inv=D.invested(s,id),name=esc(player(id).name);
-  return '<div class="closing-row"><div class="name">'+avatar(player(id))+'<div>'+name+'<small style="display:block">'+money(inv)+' investidos</small></div></div><label class="field">Valor recebido (R$)<input aria-label="Valor recebido por '+name+' (R$)" inputmode="decimal" id="final-'+id+'" value="'+esc((finalDrafts[id]?.session.id===s.id?finalDrafts[id].value:undefined)??(v===undefined?'':D.inputMoney(v)))+'" placeholder="Não informado"></label><div class="closing-actions">'+btn('Salvar','saveFinal','data-id="'+id+'" aria-label="Salvar apuração de '+name+'"','small')+btn('Fichas','count','data-id="'+id+'" aria-label="Contar fichas de '+name+'"','small ghost')+'</div><div class="net"><span>Saldo líquido</span> '+(v===undefined?'Pendente':netHtml(v-inv))+'</div></div>';
+  return '<div class="closing-row"><div class="name">'+avatar(player(id))+'<div>'+name+'<small style="display:block">'+money(inv)+' investidos</small></div></div><label class="field">Valor recebido (R$)<input aria-label="Valor recebido por '+name+' (R$)" inputmode="decimal" id="final-'+id+'" value="'+esc(finalDrafts[finalKey(s,id)]?.value??(v===undefined?'':D.inputMoney(v)))+'" placeholder="Não informado"></label><div class="closing-actions">'+btn('Salvar','saveFinal','data-id="'+id+'" aria-label="Salvar apuração de '+name+'"','small')+btn('Fichas','count','data-id="'+id+'" aria-label="Contar fichas de '+name+'"','small ghost')+'</div><div class="net"><span>Saldo líquido</span> '+(v===undefined?'Pendente':netHtml(v-inv))+'</div></div>';
  }).join('');
  const adjustments=s.cashAdjustments.length?'<details><summary>Ajustes de caixa</summary>'+s.cashAdjustments.map(a=>'<p class="help">'+money(a.amount)+' · '+esc(a.reason)+'</p>').join('')+'</details>':'';
  const actions=active?'<div class="form-actions">'+btn('Ajuste de caixa','cash','','ghost')+btn('Finalizar e salvar','finish',t.missing||t.difference?'disabled':'','primary')+'</div>':finished?'<div class="form-actions">'+btn('Abrir correção auditada','reopen','','ghost')+'</div>':'<p class="help">Partida cancelada: '+esc(s.cancelReason)+'</p>';
@@ -165,6 +165,7 @@ function administrativeSettings(){const c=state().settings;return pageHead('AS R
 
 
 let modalSession=null,roundDraft=null,photoDraft='',finalDrafts={};
+const finalKey=(s,id)=>[account()?.user_id,s.id,s.openRevision??0,id].join(':');
 const formEnd=(label='Salvar')=>'<div class="error" role="alert"></div><div class="form-actions">'+btn('Cancelar','close','','ghost')+'<button class="btn primary" type="submit">'+label+'</button></div>';
 
 function showAccount(){const u=account(),demo=repo.mode==='demo';modal('Minha conta','<div class="crew">'+avatar({...player(u?.user_id),name:u?.username||'Integrante'},'lg')+'<div class="info"><b>'+esc(demo?'Demonstração':u?.username)+'</b><small>'+esc(demo?'Dados somente neste navegador':({owner:'Administrador principal',admin:'TcheTche',organizer:'Organizador',member:'Integrante'}[u?.role]||'Conta'))+'</small></div></div><p class="help">'+(demo?'Entre no clube para acessar sua conta e os registros compartilhados.':'Você está conectado. As permissões desta conta são verificadas pelo servidor.')+'</p><div class="form-actions">'+(demo?btn('Entrar no clube','login','','primary'):btn('🎭 Meu Personagem','character','data-id="'+u.user_id+'"','primary')+btn('Alterar minha senha','password','','ghost'))+(isOwner()&&!demo?btn('Gerenciar permissões','navigate','data-route="tchetche"','ghost'):'')+btn('Sair da conta','logout','','ghost')+'</div>');}
@@ -299,27 +300,66 @@ function deleteAccountModal(id){
 let countWriter=null,countSessionId=null;
 function count(id){if(!canCount(id))throw Error('Você pode alterar somente sua própria contagem em uma partida ativa.');const s=current();let countBase=D.clone(s);countSessionId=s.id;const draft=repo.countDraft(s.id,id),last=s.counts.filter(c=>c.playerId===id).at(-1),qs=draft?.quantities||last?.quantities||s.chips.map(()=>0);if(draft){countBase.revision=draft.revision;countBase.countRevisions={...countBase.countRevisions,[id]:draft.countRevision??-1};}
 modal('Fichas de '+esc(player(id).name),'<form id="count-form" data-player="'+id+'"><p class="help">A contagem atualiza automaticamente o valor recebido no Placar. Entradas e re-buys permanecem independentes.</p>'+personalChips(s.chips).map((c,i)=>'<div class="counter-row"><span class="chip" style="--chip:'+c.color+'">'+money(c.value)+'</span><span class="value">'+money(c.value)+'</span>'+btn('−','counter','data-index="'+i+'" data-delta="-1" aria-label="Remover ficha de '+money(c.value)+'"','small')+'<input name="q'+i+'" type="number" min="0" max="1000000" step="1" value="'+D.integer(qs[i]??0,0,1000000)+'" aria-label="Quantidade de fichas de '+money(c.value)+'">'+btn('+','counter','data-index="'+i+'" data-delta="1" aria-label="Adicionar ficha de '+money(c.value)+'"','small')+'</div>').join('')+'<div class="counter-total"><span>Total em fichas</span><strong id="count-total"></strong></div><p id="count-status" class="help" role="status" aria-live="polite">'+(draft?'Contagem local recuperada. Confira antes de enviar.':last&&s.finals[id]===last.amount?'Última contagem salva no banco.':'Altere uma quantidade para salvar automaticamente, ou registre zero.')+'</p><div class="form-actions">'+btn('Registrar zero','zeroCount','','ghost small')+btn('Conferir dados atuais','resolveCount','','ghost small')+'</div>'+formEnd('Salvar contagem').replace('Cancelar','Fechar')+'</form>');
+const activeSession=()=>{
+ const latest=repo.state?.sessions.find(x=>x.id===s.id);
+ if(!latest||latest.deletedAt||latest.status!=='active'||!canCount(id,latest))throw Error('Esta sessão não está disponível para contagem.');
+ return latest;
+};
+// A successful receipt does not imply the latest revision is still ours.
+const confirmCount=(operationId,expected,quantities)=>{
+ const latest=activeSession(),last=latest.counts.filter(c=>c.playerId===id).at(-1);
+ if(last?.id!==operationId||JSON.stringify(last.quantities)!==JSON.stringify(quantities)||latest.finals[id]!==last.amount||
+    (repo.mode==='cloud'&&(latest.countRevisions?.[id]!==expected+1||latest.openRevision!==countBase.openRevision))){
+  writer.pause();
+  throw Error('A contagem mudou ou ainda não foi confirmada. Confira os dados atuais antes de salvar.');
+ }
+ countBase=D.clone(latest);
+};
 countWriter=new DebouncedWriter({persist:quantities=>repo.saveCountDraft(s.id,id,quantities?{sessionId:s.id,playerId:id,quantities,revision:countBase.revision,countRevision:countBase.countRevisions?.[id]??0}:null),status:(status,error)=>{const el=$('#count-status');if(el&&el.closest('form')?.dataset.player===id&&countSessionId===s.id)el.textContent=({pending:'Alteração local · aguardando envio…',saving:'Salvando no banco…',saved:repo.mode==='demo'?'Contagem salva na demonstração.':'Contagem e valor recebido confirmados no banco.',invalid:'Quantidade inválida. Corrija antes de salvar.',error:'Não salvo no banco. A contagem válida está preservada neste aparelho. '+(error?.message||'')})[status];},save:async quantities=>{
-if(repo.pending){if(repo.pending.type!=='count'||repo.pending.sessionId!==s.id||repo.pending.payload.playerId!==id)throw Error('Confira o envio pendente antes de salvar a contagem.');await repo.retry();countBase=D.clone(repo.state.sessions.find(x=>x.id===s.id));}
-const latest=repo.state.sessions.find(x=>x.id===s.id),previous=latest?.counts.filter(c=>c.playerId===id).at(-1),amount=quantities.reduce((sum,q,i)=>sum+q*s.chips[i].value,0);
-if(!latest||latest.deletedAt||latest.status!=='active')throw Error('Esta sessão não está disponível para contagem.');
-if(JSON.stringify(previous?.quantities)!==JSON.stringify(quantities)||latest.finals[id]!==amount){await commit('count',{playerId:id,quantities,useFinal:true},countBase);}
-countBase=D.clone(repo.state.sessions.find(x=>x.id===s.id));delete finalDrafts[id];render();
+if(writer.reviewing)throw Error('Aguarde a conferência dos dados atuais.');
+if(repo.pending){
+ const pending=repo.pending;
+ if(pending.type!=='count'||pending.sessionId!==s.id||pending.payload.playerId!==id)throw Error('Confira o envio pendente antes de salvar a contagem.');
+ await repo.retry();
+ confirmCount(pending.id,pending.payload.expectedCountRevision,pending.payload.quantities);
+}
+const latest=activeSession(),previous=latest.counts.filter(c=>c.playerId===id).at(-1),amount=quantities.reduce((sum,q,i)=>sum+q*s.chips[i].value,0);
+if(JSON.stringify(previous?.quantities)!==JSON.stringify(quantities)||latest.finals[id]!==amount){
+ const operationId=D.uuid(),expected=countBase.countRevisions?.[id]??0;
+ await commit('count',{playerId:id,quantities,useFinal:true},countBase,operationId);
+ confirmCount(operationId,expected,quantities);
+}
+delete finalDrafts[finalKey(s,id)];render();
 }});
-countWriter.rebase=()=>{countBase=D.clone(repo.state.sessions.find(x=>x.id===s.id));const latest=countBase.finals[id];$('#count-status').textContent='Valor confirmado no banco: '+(latest===undefined?'Não informado':money(latest))+'. Sua edição foi preservada. Confira antes de salvar.';};updateCount();// Rascunhos recuperados exigem conferência antes do reenvio.
+const writer=countWriter;
+writer.rebase=async()=>{
+ if(writer.busy||writer.reviewing)throw Error('Aguarde o envio atual.');
+ writer.reviewing=true;
+ // Cancel the scheduled write while keeping the draft in the form and storage.
+ writer.pause();
+ try{
+  if(repo.mode==='demo')repo.startDemo();else await repo.load();
+  if(countWriter!==writer)return;
+  writer.pause();
+  countBase=D.clone(activeSession());
+  const latest=countBase.finals[id];
+  $('#count-status').textContent='Valor confirmado no banco: '+(latest===undefined?'Não informado':money(latest))+'. Sua edição foi preservada. Confira antes de salvar.';
+ }finally{writer.reviewing=false;}
+};
+updateCount();// Rascunhos recuperados exigem conferência antes do reenvio.
 
 }
 function updateCount(changed=false){try{const form=$('#count-form'),s=repo.state.sessions.find(s=>s.id===countSessionId);const quantities=s.chips.map((c,i)=>{const value=form.elements['q'+i].value;if(value==='')throw Error('Preencha todas as quantidades, inclusive zero.');return D.integer(Number(value),0,1000000);});$('#count-total').textContent=money(s.chips.reduce((sum,c,i)=>sum+quantities[i]*c.value,0));if(changed)countWriter.queue(quantities);return quantities;}catch(e){$('#count-total').textContent='Quantidade inválida';countWriter?.invalidate();if(changed)throw e;}}
 
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-action]');if(!b)return;e.preventDefault();const a=b.dataset.action,id=b.dataset.id;try{if(writeActions.has(a)&&!canWrite())throw Error('Esta ação exige permissão de organizador.');
  if(a==='purgeSession'){if(!isOwner())throw Error('Somente Davi303 pode deletar permanentemente.');const target=state().deletedSessions.find(s=>s.id===id);if(!target)throw Error('Partida indisponível.');modal('Deletar partida permanentemente','<form id="purge-form" data-id="'+target.id+'" data-revision="'+target.revision+'"><p>'+esc(target.name)+' · '+fmtDate(target.startedAt)+'</p><p>Esta partida e seus registros serão apagados. Não será possível recuperá-la pela aplicação.</p>'+formEnd('Confirmar')+'</form>');}else if(a==='character')await openCharacter(id);else if(a==='deleteAccount')deleteAccountModal(b.dataset.user);else if(a==='close')dismissDialog();else if(a==='demo'){throw Error('Entre com sua conta para continuar.');}
- else if(a==='myAccount')showAccount();else if(a==='signup')showSignup();else if(a==='password')modal('Alterar senha',passwordForm());else if(a==='refreshAccount'){await repo.load();render();}else if(a==='accountPermission')permissionModal(b.dataset);else if(a==='login')showLogin();else if(a==='connection')showConnection();else if(a==='logout'){await repo.logout();close();route='inicio';location.hash=route;render();}
+ else if(a==='myAccount')showAccount();else if(a==='signup')showSignup();else if(a==='password')modal('Alterar senha',passwordForm());else if(a==='refreshAccount'){await repo.load();render();}else if(a==='accountPermission')permissionModal(b.dataset);else if(a==='login')showLogin();else if(a==='connection')showConnection();else if(a==='logout'){await repo.logout();finalDrafts={};selectedSession=null;close();route='inicio';location.hash=route;render();}
  else if(a==='navigate'){close();route=b.dataset.route;location.hash=route;render();}
  else if(a==='new')newSession();else if(a==='open'){close();selectedSession=id;location.hash=state().sessions.find(s=>s.id===id).status==='active'?'mesa':'placar';route=location.hash.slice(1);render();}
  else if(a==='more')modal('Explore o clube','<nav class="nav">'+visibleNavs().map(n=>'<a href="#'+n[0]+'" data-action="navigate" data-route="'+n[0]+'"'+navCurrent(n[0])+'><span aria-hidden="true">'+n[1]+'</span>'+n[2]+'</a>').join('')+'</nav>');
  else if(a==='seat')seat(id);else if(a==='count')count(id);
  else if(a==='counter'){const el=$('#count-form').elements['q'+b.dataset.index];el.value=Math.max(0,Number(el.value)+Number(b.dataset.delta));updateCount(true);}
- else if(a==='zeroCount'){for(const el of $('#count-form').querySelectorAll('input[type=number]'))el.value=0;updateCount(true);}else if(a==='resolveCount'){if(repo.mode==='demo')repo.startDemo();else await repo.discardPending();countWriter.rebase();toast('Dados atuais conferidos. Revise sua contagem e clique em Salvar contagem.');}else if(a==='restoreSession')reasonModal(a,id);
+ else if(a==='zeroCount'){for(const el of $('#count-form').querySelectorAll('input[type=number]'))el.value=0;updateCount(true);}else if(a==='resolveCount'){await countWriter.rebase();toast('Dados atuais conferidos. Revise sua contagem e clique em Salvar contagem.');}else if(a==='restoreSession')reasonModal(a,id);
  else if(a==='finalModal')amountModal('final',id);else if(a==='adjust'||a==='cash')amountModal(a,id);
  else if(['void','deleteRound','reopen','cancel','deleteSession'].includes(a))reasonModal(a,id);
  else if(a==='round'){
@@ -330,7 +370,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-acti
  else if(a==='toggleMode'){b.disabled=true;await commit('mode',{mode:current().mode==='quick'?'full':'quick'});toast('Modo alterado. Todos os registros foram preservados.');}
  else if(a==='presence'){const p=current().participants.find(x=>x.playerId===id);b.disabled=true;await commit('presence',{playerId:id,present:!p.present});seat(id);}
  else if(a==='sessionChips'){close();route='config';location.hash=route;render();}
- else if(a==='saveFinal'){const value=D.cents($('#final-'+id).value),s=finalDrafts[id]?.session||current();b.disabled=true;await commit('final',{playerId:id,amount:value},s);delete finalDrafts[id];render();toast('Apuração salva.');}
+ else if(a==='saveFinal'){const value=D.cents($('#final-'+id).value),key=finalKey(current(),id),draft=finalDrafts[key];b.disabled=true;await commit('final',{playerId:id,amount:value},draft?.session||current());if(finalDrafts[key]===draft)delete finalDrafts[key];render();toast('Apuração salva.');}
  else if(a==='finish'){modalSession=D.clone(current());confirmModal('Finalizar Pokerzada?','Os valores estão conferidos. A sessão será bloqueada para alterações comuns e entrará nos rankings.','finish');}
  else if(a==='confirmed'){b.disabled=true;if(b.dataset.confirm==='finish'){await commit('finalize',{},modalSession);close();toast('Pokerzada finalizada. Mesa conferida! ♣');}if(b.dataset.confirm==='reset'){repo.resetDemo();selectedSession=null;close();render();toast('Demonstração limpa.');}}
  else if(a==='profile')profile(id);else if(a==='editPlayer')editPlayer(id);else if(a==='removePhoto'){photoDraft='';$('#photo-status').textContent='As iniciais serão usadas.';}
@@ -355,8 +395,10 @@ document.addEventListener('submit',async e=>{const f=e.target;if(!f.id)return;e.
  else if(f.id==='new-form'){
   const players=new FormData(f).getAll('players');
   if(players.length<2)throw Error('Selecione pelo menos dois jogadores para abrir a mesa.');
-  const id=D.uuid();
-  await commit('create',{id,name:p.name,ancient:p.ancient,mode:p.mode,variant:p.variant,buyin:stake(p.buyin,'Entrada inicial'),rebuy:stake(p.rebuy,'Recompra'),startedAt:new Date(p.startedAt).toISOString(),players,chips:chipsFrom(f,state().settings.chips)},null);
+  // Reusing the form after a lost reply must replay the original receipt.
+  const id=f.sessionId??=D.uuid();
+  f.operationId??=D.uuid();
+  await commit('create',{id,name:p.name,ancient:p.ancient,mode:p.mode,variant:p.variant,buyin:stake(p.buyin,'Entrada inicial'),rebuy:stake(p.rebuy,'Recompra'),startedAt:new Date(p.startedAt).toISOString(),players,chips:chipsFrom(f,state().settings.chips)},null,f.operationId);
   selectedSession=id;close();route='mesa';location.hash=route;render();
  }
  else if(f.id==='rebuy-form'){
@@ -384,7 +426,7 @@ document.addEventListener('submit',async e=>{const f=e.target;if(!f.id)return;e.
  else if(f.id==='chips-form'){await commit('chips',{chips:chipsFrom(f,current().chips)},modalSession);close();toast('Cores da sessão atualizadas.');}
  else if(f.id==='export-form'){const selected=new FormData(f).getAll('highlights').map(Number);if(!selected.length||selected.length>4)throw Error('Escolha de 1 a 4 destaques.');const period=retroFrom||retroTo?(retroFrom||'Início')+' a '+(retroTo||'hoje'):'Toda a história';const image=await exportRetro(state(),retroSessions(),{format:p.format,money:!!p.money,photos:!!p.photos,period,selected});modal('Sua retrospectiva está pronta','<img class="export-preview" alt="Cartão da retrospectiva" src="'+image+'"><div class="form-actions"><a class="btn primary" href="'+image+'" download="retrospectiva-pokerzada.png">Baixar PNG</a>'+btn('Compartilhar','shareImage','','ghost')+'</div>');$('#dialog [data-action="shareImage"]').onclick=async()=>{try{const blob=await(await fetch(image)).blob(),file=new File([blob],'retrospectiva-pokerzada.png',{type:'image/png'});if(navigator.canShare?.({files:[file]}))await navigator.share({files:[file],title:'A Pokerzada Lendária'});else toast('Baixe a imagem e envie pelo seu aplicativo.');}catch(e){if(e.name!=='AbortError')toast(e.message);}};}
  }catch(err){formError(f,err);}finally{delete f.dataset.busy;if(submit)submit.disabled=false;}});
-document.addEventListener('input',e=>{if(e.target.closest('#count-form')){try{updateCount(true);}catch{}}if(e.target.id.startsWith('final-')){const id=e.target.id.slice(6);finalDrafts[id]={value:e.target.value,session:finalDrafts[id]?.session.id===current().id?finalDrafts[id].session:D.clone(current())};}});
+document.addEventListener('input',e=>{if(e.target.closest('#count-form')){try{updateCount(true);}catch{}}if(e.target.id.startsWith('final-')){const key=finalKey(current(),e.target.id.slice(6));finalDrafts[key]={value:e.target.value,session:finalDrafts[key]?.session??D.clone(current())};}});
 document.addEventListener('change',async e=>{const el=e.target;try{if(el.dataset.filter){filters[el.dataset.filter]=el.value;render();}else if(el.id==='session-select'){selectedSession=el.value;finalDrafts={};render();}else if(el.form?.id==='new-form'&&el.name==='mode'){$('#mode-help').textContent=modeHelp[el.value];$('#new-variant').hidden=el.value!=='full';}else if(el.id==='card-owner')paintCards();else if(el.closest('#round-form'))checkCards();else if(el.id==='photo-file'){photoDraft=await photo(el.files[0]);$('#photo-status').textContent='Foto preparada e reduzida para o perfil.';}else if(el.id==='restore-file'){if(repo.mode!=='demo')throw Error('Restauração disponível somente na demonstração.');if(el.files[0].size>20000000)throw Error('Backup muito grande.');repo.restoreDemo(JSON.parse(await el.files[0].text()));selectedSession=null;render();toast('Backup restaurado na demonstração.');}else if(el.id==='chart-type'){chartType=el.value;render();}else if(el.id==='chart-from'||el.id==='chart-to'){chartFrom=$('#chart-from').value;chartTo=$('#chart-to').value;render();}else if(el.dataset.chartPlayer){if(el.checked)excludedChartPlayers.delete(el.dataset.chartPlayer);else excludedChartPlayers.add(el.dataset.chartPlayer);drawChart();}else if(el.id==='retro-period'){retroPeriod=el.value;const today=D.localDate(new Date());if(retroPeriod==='month'){retroFrom=today.slice(0,7)+'-01';retroTo=today;}else if(retroPeriod==='year'){retroFrom=today.slice(0,4)+'-01-01';retroTo=today;}else if(retroPeriod==='all'){retroFrom='';retroTo='';}render();}else if(el.id==='retro-from'||el.id==='retro-to'){retroFrom=$('#retro-from').value;retroTo=$('#retro-to').value;retroPeriod='custom';render();}}catch(err){toast(err.message);}});
 document.addEventListener('invalid',e=>{
  if(e.target.form?.matches('.public-form,#new-form'))for(let el=e.target.parentElement;el&&el!==e.target.form;el=el.parentElement)if(el.tagName==='DETAILS')el.open=true;
@@ -393,7 +435,7 @@ document.addEventListener('error',e=>{if(e.target.matches?.('.character-face img
 window.addEventListener('hashchange',()=>{route=location.hash.slice(1)||'inicio';if(route!=='mais'){render();window.scrollTo(0,0);}});
 window.addEventListener('storage',e=>{if(repo.mode==='demo'&&e.key==='pokerzada-demo-v1'){repo.startDemo();render();}});
 window.addEventListener('online',()=>{if(repo.mode==='cloud')repo.reconcilePending().then(()=>repo.load()).catch(e=>toast(e.message));});
-repo.changed=()=>{render();if(route==='placar')for(const [id,d]of Object.entries(finalDrafts)){const el=$('#final-'+id);if(el)el.value=d.value;}};
+repo.changed=()=>render();
 repo.status=t=>{
  statusText=t;
  const el=$('#sync-status');if(el)el.textContent=t;

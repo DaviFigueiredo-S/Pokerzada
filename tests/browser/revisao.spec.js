@@ -206,6 +206,34 @@ test('Estatísticas, navegação e Retrospectiva usam os mesmos critérios na te
  expect(await image.failure()).toBeNull();
 });
 
+test('abertura confirmada sem resposta mantém uma única mesa no reenvio',async({page,request})=>{
+ const f=await fixture(request),api=fixtureApi(request,f.owner),sent=[];
+ await isolatedPage(page,f.owner,c=>{
+  if(c.type!=='create')return;
+  sent.push(c);return sent.length===1?'lost':null;
+ });
+ await page.locator('.home-hero [data-action=new]').click();
+ const form=page.locator('#new-form'),submit=form.getByRole('button',{name:'Abrir a mesa'});
+ await form.locator('[name=ancient]').fill('Teste');
+ await form.locator('[name=players][value="'+f.owner+'"]').check();
+ await form.locator('[name=players][value="'+f.member+'"]').check();
+ await form.locator('.new-extras > summary').click();
+ await form.locator('[name=name]').fill('Mesa de reenvio');
+ await submit.click();
+ await expect(form.locator('.error')).toContainText('Não foi possível conectar');
+ const status=page.waitForResponse(r=>r.url().endsWith('/poker_operation_status'));
+ await page.evaluate(()=>window.dispatchEvent(new Event('online')));
+ await status;
+ await expect(page.locator('[data-action=pending]')).toHaveCount(0);
+ await page.waitForTimeout(1050);
+ await submit.click();
+ await expect(page.locator('.arena .seat')).toHaveCount(2);
+ const saved=(await api.snapshot()).sessions.filter(s=>s.name==='Mesa de reenvio');
+ expect(saved).toHaveLength(1);
+ expect(new Set(sent.map(c=>c.id)).size).toBe(1);
+ expect(saved[0].id).toEqual(sent[0].payload.id);
+});
+
 test('Re-Buy confirmado sem resposta, reconexão e reenvio no mesmo formulário',async({page,request})=>{
  const f=await fixture(request),api=fixtureApi(request,f.owner),sent=[];
  await isolatedPage(page,f.owner,c=>{

@@ -15,8 +15,23 @@ export class Repository{
  async login(username,password){const a=await this.request('/functions/v1/poker-auth',{action:'login',username,password},false);this.auth=a;this.saveAuth();try{await this.activate();}catch(e){this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);this.changed();throw e;}}
  async resume(){const saved=read(sessionStorage,AUTH);if(!saved?.session||saved.project!==this.config.supabaseUrl)return false;this.auth=saved.session;try{await this.refreshToken();}catch(e){if(!temporary(e)){this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);return false;}this.status('Conexão instável • tentando renovar a sessão');}try{await this.activate();return true;}catch{this.disconnect();this.auth=null;this.mode='none';this.state=null;sessionStorage.removeItem(AUTH);return false;}}
  get countDraftPrefix(){return 'pokerzada-count-v1:'+this.mode+':'+this.config.supabaseUrl+':'+(this.auth?.user?.id||'demo')+':';}
- countDraft(sid,pid){return read(localStorage,this.countDraftPrefix+sid+':'+pid);}
- saveCountDraft(sid,pid,draft){const key=this.countDraftPrefix+sid+':'+pid;if(draft)localStorage.setItem(key,JSON.stringify(draft));else localStorage.removeItem(key);}
+ countDraft(sid,pid){
+  const key=this.countDraftPrefix+sid+':'+pid;
+  return read(sessionStorage,key)??read(localStorage,key);
+ }
+ saveCountDraft(sid,pid,draft){
+  // Prefer this tab on reload. Keep the latest browser copy for a new session.
+  const key=this.countDraftPrefix+sid+':'+pid;
+  if(draft){
+   const data=JSON.stringify(draft);
+   localStorage.setItem(key,data);
+   sessionStorage.setItem(key,data);
+  }else{
+   const own=sessionStorage.getItem(key);
+   if(!own||localStorage.getItem(key)===own)localStorage.removeItem(key);
+   sessionStorage.removeItem(key);
+  }
+ }
  countDrafts(){const out=[];for(let i=0;i<localStorage.length;i++){const key=localStorage.key(i);if(key?.startsWith(this.countDraftPrefix)){const d=read(localStorage,key);if(d)out.push(d);}}return out;}
  get pendingPrefix(){return PENDING+':'+this.config.supabaseUrl+':'+this.auth?.user?.id;}
  get pendingKey(){return this.pendingStorageKey||this.pendingPrefix;}
