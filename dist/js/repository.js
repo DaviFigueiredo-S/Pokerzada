@@ -83,6 +83,8 @@ export class Repository{
   }
  }
  clearPending(key,cmd){
+  if(this.verifyOnly===cmd)this.verifyOnly=null;
+  if(this.retryReceipt===cmd)this.retryReceipt=null;
   if(read(localStorage,key)?.id===cmd.id)localStorage.removeItem(key);
   if(this.pending===cmd)this.selectPending();
  }
@@ -90,16 +92,30 @@ export class Repository{
   this.disconnect();this.mode='cloud';this.state=null;this.restorePending();
   const generation=this.generation;
   this.timer=setInterval(()=>{
-   if(!globalThis.document?.hidden&&!this.loading)this.poll();
+   if(globalThis.document?.hidden||this.loading||this.needsRecovery||this.reconciling)return;
+   this.poll();
   },10000+Math.floor(Math.random()*2000));
   this.tokenTimer=setInterval(()=>this.refreshToken().catch(()=>this.status('Conexão instável • renovação da sessão pendente')),1800000);
-  this.resumeChannel=()=>{
-   if(generation!==this.generation||globalThis.document?.hidden)return;
+  this.resumeChannel=event=>{
+   if(generation!==this.generation||globalThis.document?.hidden||(event.type==='pageshow'&&!event.persisted))return;
+   // Depois de uma suspensão o navegador ainda pode indicar OPEN para um
+   // canal morto. Preserve o canal se a aba só ficou oculta por pouco tempo.
+   const interrupted=event.type!=='visibilitychange'||Date.now()-this.channelAt>30000;
+   if(interrupted&&!this.restarting){
+    this.restarting=true;
+    const old=this.ws;this.ws=null;
+    clearInterval(this.heartbeat);clearTimeout(this.joinTimer);clearTimeout(this.reconnectTimer);
+    old?.close();
+   }
    if(!this.ws||this.ws.readyState>=2)this.subscribe();
+   if(this.sending&&this.pending)this.resumeAfterSend=this.pending;
+   this.needsRecovery=true;
+   this.scheduleSync();
   };
-  this.onVisible=()=>{if(!globalThis.document?.hidden){this.resumeChannel();this.poll(true);}};
-  globalThis.document?.addEventListener?.('visibilitychange',this.onVisible);
+  globalThis.document?.addEventListener?.('visibilitychange',this.resumeChannel);
+  globalThis.document?.addEventListener?.('resume',this.resumeChannel);
   window.addEventListener?.('online',this.resumeChannel);
+  window.addEventListener?.('pageshow',this.resumeChannel);
   this.subscribe();
   try{await this.load();}
   catch(e){
@@ -112,7 +128,12 @@ export class Repository{
  }
  poll(fresh=false){
   const generation=this.generation;
-  this.load(fresh).catch(()=>{if(generation===this.generation)this.status('Sem conexão • última leitura preservada');});
+  this.load(fresh).then(()=>{
+   // A mesa continua atualizando mesmo se a consulta de recibos estiver indisponível.
+   if(!fresh&&generation===this.generation&&this.retryReceipt&&this.pending===this.retryReceipt&&!this.sending){
+    this.retryReceipt=null;this.needsRecovery=true;this.scheduleSync();
+   }
+  }).catch(()=>{if(generation===this.generation)this.status('Sem conexão • última leitura preservada');});
  }
  async refreshToken(){
   if(!this.auth?.refresh_token)return;
@@ -241,29 +262,56 @@ export class Repository{
    }
    if(this.generation!==generation)throw Error('Sessão alterada.');
    return this.state;
-  }finally{if(this.generation===generation)this.sending=false;}
+  }finally{
+   if(this.generation===generation){
+    this.sending=false;
+    // Ao despertar, o navegador pode avisar que voltou antes de rejeitar o HTTP anterior.
+    if(this.resumeAfterSend===cmd){
+     this.resumeAfterSend=null;
+     if(this.pending===cmd){this.needsRecovery=true;this.scheduleSync();}
+    }
+   }
+  }
  }
- async reconcilePending(){
+ async reconcilePending(automatic=false){
   if(this.reconciling)return this.reconciling;
   if(!this.pending||this.sending)return;
-  const task=this.recoverAll();
+  const task=this.recoverAll(automatic);
   this.reconciling=task;
   try{return await task;}finally{if(this.reconciling===task)this.reconciling=null;}
  }
- async recoverAll(){
+ async recoverAll(automatic){
   const generation=this.generation;
   while(this.pending&&this.generation===generation){
    const cmd=this.pending;
-   await this.recover();
+   const verify=automatic&&this.verifyOnly===cmd;
+   await this.recover(verify);
+   if(verify&&this.pending===cmd)return;
    if(this.pending===cmd)throw Error('Confira o envio pendente antes de continuar.');
   }
  }
- async recover(){
+ async recover(verify=false){
   const cmd=this.pending,key=this.pendingKey,generation=this.generation;
-  const result=await this.request('/rest/v1/rpc/poker_operation_status',{operation_id:cmd.id});
+  let result;
+  try{result=await this.request('/rest/v1/rpc/poker_operation_status',{operation_id:cmd.id});}
+  catch(e){
+   if(this.generation===generation&&this.pending===cmd&&temporary(e))this.retryReceipt=cmd;
+   throw e;
+  }
+  if(this.retryReceipt===cmd)this.retryReceipt=null;
   if(this.generation!==generation||this.pending!==cmd)return;
   if(result.applied){this.clearPending(key,cmd);await this.load();return;}
-  return this.execute(cmd);
+  // Se o próprio reenvio ficou sem resposta, o próximo ciclo só confere o
+  // recibo. A ausência dele não deve disparar uma sequência de gravações.
+  if(this.verifyOnly===cmd)this.verifyOnly=null;
+  if(verify)return;
+  try{return await this.execute(cmd);}
+  catch(e){
+   if(this.generation===generation&&this.pending===cmd&&temporary(e)){
+    this.verifyOnly=this.retryReceipt=cmd;
+   }
+   throw e;
+  }
  }
  async retry(){if(this.pending)return this.reconcilePending();}
  async discardPending(){
@@ -326,10 +374,46 @@ export class Repository{
    this.tableReceipt=finish;
   });
  }
- subscribe(){
+ // Agrupe os avisos de retorno, da inscrição e de alterações na mesma janela.
+ scheduleSync(){
+  if(this.eventTimer)return;
+  const generation=this.generation;
+  this.eventTimer=setTimeout(()=>{
+   this.eventTimer=null;
+   if(generation!==this.generation)return;
+   const recover=this.needsRecovery,read=this.needsPoll;
+   this.restarting=this.needsRecovery=this.needsPoll=false;
+   this.flushTables();
+   if(recover&&this.pending&&!this.sending){
+    // A conciliação já consulta a mesa ao confirmar o recibo.
+    this.reconcilePending(true).catch(e=>{
+     if(generation!==this.generation)return;
+     if(read)this.poll(true);
+     if(temporary(e))this.status('Sem conexão • última leitura preservada');
+     else this.recoveryError?.(e);
+    });
+   }else if(recover||read)this.poll(true);
+  },80);
+ }
+ subscribe(renewed=false){
   if(this.mode!=='cloud'||!this.auth||this.ws?.readyState<=1)return;
   clearTimeout(this.reconnectTimer);
   const generation=this.generation,topic='realtime:pokerzada';
+  // Uma única renovação por tentativa, mesmo se o relógio local estiver adiantado.
+  if(!renewed&&this.auth.refresh_token&&this.auth.expires_at<=Date.now()/1000+60){
+   if(this.joiningAfterRefresh)return;
+   this.joiningAfterRefresh=true;
+   this.refreshToken().then(()=>{
+    if(generation!==this.generation)return;
+    this.joiningAfterRefresh=false;
+    this.subscribe(true);
+   },()=>{
+    if(generation!==this.generation)return;
+    this.joiningAfterRefresh=false;
+    this.reconnectTimer=setTimeout(()=>{if(generation===this.generation)this.subscribe();},10000);
+   });
+   return;
+  }
   let ws,waitingForHeartbeat;
   const current=()=>this.generation===generation&&this.ws===ws;
   const reconnect=()=>{
@@ -342,7 +426,7 @@ export class Repository{
   try{
    ws=new WebSocket(this.config.supabaseUrl.replace('https:','wss:')+'/realtime/v1/websocket?apikey='+encodeURIComponent(this.config.publishableKey)+'&vsn=1.0.0');
   }catch{this.ws=undefined;reconnect();return;}
-  this.ws=ws;
+  this.ws=ws;this.channelAt=Date.now();
   this.joinTimer=setTimeout(reconnect,10000);
   ws.onclose=ws.onerror=reconnect;
   ws.onopen=()=>{
@@ -359,6 +443,7 @@ export class Repository{
   };
   ws.onmessage=e=>{
    if(!current())return;
+   this.channelAt=Date.now();
    let data;
    try{data=JSON.parse(e.data);}catch{return;}
    if(data?.event==='phx_reply'&&data.ref===waitingForHeartbeat){waitingForHeartbeat=null;return;}
@@ -374,24 +459,25 @@ export class Repository{
    const subscribed=data.event==='system'&&data.payload?.status==='ok'&&data.payload.extension==='postgres_changes';
    if(joined||subscribed||data.event==='postgres_changes'){
     if(joined||subscribed||!this.queueTable(data.payload?.data))this.needsPoll=true;
-    if(!this.eventTimer)this.eventTimer=setTimeout(()=>{
-     this.eventTimer=null;
-     if(generation!==this.generation)return;
-     this.flushTables();
-     if(this.needsPoll){this.needsPoll=false;this.poll(true);}
-    },80);
+    this.scheduleSync();
    }
   };
  }
  disconnect(){
   this.liveTables=null;this.needsPoll=false;
+  this.restarting=this.needsRecovery=this.joiningAfterRefresh=false;
+  this.retryReceipt=this.resumeAfterSend=this.verifyOnly=null;
   this.generation++;this.tableReceipt?.(true);this.loading=null;this.nextLoad=null;this.reconciling=null;
   this.sending=false;this.refreshing=null;this.pendingQueue=[];this.pendingStorageKey=null;this.lastSignature=null;
   this.lightUnavailable=false;this.reconnectAttempts=0;
   clearInterval(this.timer);clearInterval(this.tokenTimer);clearInterval(this.heartbeat);
   clearTimeout(this.reconnectTimer);clearTimeout(this.joinTimer);clearTimeout(this.eventTimer);this.eventTimer=null;
-  if(this.onVisible)globalThis.document?.removeEventListener?.('visibilitychange',this.onVisible);
-  if(this.resumeChannel)window.removeEventListener?.('online',this.resumeChannel);
+  if(this.resumeChannel){
+   globalThis.document?.removeEventListener?.('visibilitychange',this.resumeChannel);
+   globalThis.document?.removeEventListener?.('resume',this.resumeChannel);
+   window.removeEventListener?.('online',this.resumeChannel);
+   window.removeEventListener?.('pageshow',this.resumeChannel);
+  }
   this.ws?.close();this.ws=null;
  }
  async logout(){

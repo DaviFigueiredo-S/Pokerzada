@@ -434,7 +434,7 @@ document.addEventListener('invalid',e=>{
 document.addEventListener('error',e=>{if(e.target.matches?.('.character-face img'))e.target.remove();},true);
 window.addEventListener('hashchange',()=>{route=location.hash.slice(1)||'inicio';if(route!=='mais'){render();window.scrollTo(0,0);}});
 window.addEventListener('storage',e=>{if(repo.mode==='demo'&&e.key==='pokerzada-demo-v1'){repo.startDemo();render();}});
-window.addEventListener('online',()=>{if(repo.mode==='cloud')repo.reconcilePending().then(()=>repo.load()).catch(e=>toast(e.message));});
+repo.recoveryError=e=>toast(e.message);
 repo.changed=()=>render();
 repo.status=t=>{
  statusText=t;
