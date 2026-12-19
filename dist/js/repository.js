@@ -327,11 +327,20 @@ export class Repository{
      data.type!=='UPDATE'||data.errors?.length)return false;
   const row=data.record?.data,account=this.state?.account;
   if(!row||!account?.approved||!account.active||account.must_change_password||account.user_id!==this.auth?.user?.id||
-     !row.name||!row.mode||!row.variant||!row.startedAt||row.id!==data.record.id||row.status!=='active'||row.deletedAt||!Number.isSafeInteger(row.revision)||
+     !row.name||!row.mode||!row.variant||!row.startedAt||row.id!==data.record.id||!['active','finished'].includes(row.status)||row.deletedAt||!Number.isSafeInteger(row.revision)||
      !['participants','chips','entries','counts','rounds','cashAdjustments','closures'].every(key=>Array.isArray(row[key]))||
      !row.finals||typeof row.finals!=='object')return false;
+  // O fechamento já traz a apuração na linha confirmada. Só dispense a
+  // leitura simultânea de todo o histórico se o fechamento for desta revisão.
+  if(row.status==='finished'){
+   const last=row.closures.at(-1);
+   if(!row.endedAt||last?.revision!==row.revision||last.snapshot?.id!==row.id||last.snapshot.status!=='finished')return false;
+  }
   const old=this.state.sessions?.find(s=>s.id===row.id);
-  if(!old||old.status!=='active'||old.deletedAt)return false;
+  if(!old||old.deletedAt)return false;
+  if(old.status==='finished'&&row.status==='finished'&&old.revision===row.revision)return true;
+  const reopened=old.status==='finished'&&row.status==='active'&&row.openRevision===row.revision&&row.revision>old.revision;
+  if(old.status!=='active'&&!reopened)return false;
   if(row.revision<=old.revision)return true;
   this.liveTables??=new Map();
   if((this.liveTables.get(row.id)?.revision??0)<row.revision)this.liveTables.set(row.id,row);
@@ -344,7 +353,7 @@ export class Repository{
   let changed=false;
   const sessions=this.state.sessions.map(s=>{
    const newer=rows.get(s.id);
-   if(!newer||s.status!=='active'||s.deletedAt||newer.revision<=s.revision)return s;
+   if(!newer||!['active','finished'].includes(s.status)||s.deletedAt||newer.revision<=s.revision)return s;
    changed=true;return newer;
   });
   if(changed){

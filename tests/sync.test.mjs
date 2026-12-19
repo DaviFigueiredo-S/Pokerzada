@@ -232,6 +232,48 @@ test('uma rajada de dez atualizações completas usa a versão mais recente sem 
  assert.equal(repo.state.sessions[0].revision,11);assert.equal(renders,1);
 });
 
+test('fechamento completo confirma a nova revisão na tela sem reler o histórico',async t=>{
+ const {repo,table,snapshot,frame,tick}=realtimeTable(t);
+ const end='2026-12-18T23:00:00Z';
+ const close={...table(3),status:'finished',endedAt:end,finals:{p:500}};
+ const complete={...close,closures:[{revision:3,at:end,snapshot:close}]};
+ let reads=0;
+ repo.request=async()=>{reads++;return snapshot(1);};
+ frame(table(2));frame(complete);frame(table(2));
+ await tick();
+ assert.equal(reads,0);
+ assert.deepEqual(repo.state.sessions[0],complete);
+ frame(complete);await tick();
+ assert.equal(reads,0);
+ repo.request=async()=>{reads++;return snapshot(4);};
+ frame(table(4));await tick();
+ assert.equal(reads,1);
+ assert.equal(repo.state.sessions[0].status,'active');
+});
+
+test('fechamento truncado ou sem a revisão da apuração exige uma leitura autenticada',async t=>{
+ const {repo,table,snapshot,frame,tick}=realtimeTable(t);
+ let reads=0;
+ repo.request=async()=>{reads++;return snapshot(1);};
+ const close={...table(3),status:'finished',endedAt:'2026-12-18T23:00:00Z'};
+ for(const closures of [[],[{revision:2,snapshot:close}],[{revision:3}]]){
+  frame({...close,closures});await tick();
+  assert.equal(repo.state.sessions[0].status,'active');
+ }
+ assert.equal(reads,3);
+});
+
+test('reabertura confirmada pelo banco volta ao jogo sem multiplicar consultas',async t=>{
+ const {repo,table,snapshot,frame,tick}=realtimeTable(t);
+ repo.state.sessions[0]={...table(3),status:'finished'};
+ let reads=0;
+ repo.request=async()=>{reads++;return snapshot(4);};
+ frame({...table(4),openRevision:4});await tick();
+ assert.equal(reads,0);
+ assert.equal(repo.state.sessions[0].status,'active');
+ assert.equal(repo.state.sessions[0].openRevision,4);
+});
+
 test('uma consulta iniciada antes do evento não faz a mesa regredir',async t=>{
  const {repo,table,snapshot,frame,tick}=realtimeTable(t);
  const pending=Promise.withResolvers();repo.request=()=>pending.promise;
